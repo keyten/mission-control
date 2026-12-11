@@ -1,0 +1,23 @@
+[project]
+name = "mission-control"
+version = "0.1.0"
+description = "Mission Control command-line application"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ortools>=9.15.6755",
+    "rich>=15.0.0",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+mission-control = "mission_control.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.13.14,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
