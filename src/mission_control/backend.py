@@ -519,14 +519,18 @@ def _matcher_inputs(
     staffing_mission_ids = {mission.id for mission in missions}
     filled_positions: set[PositionId] = set()
     accepted_profiles: set[CrewMemberProfileId] = set()
-    pending_profiles: set[CrewMemberProfileId] = set()
+    pending_positions: defaultdict[CrewMemberProfileId, dict[MissionId, PositionId]] = (
+        defaultdict(dict)
+    )
     declines: defaultdict[CrewMemberProfileId, set[MissionId]] = defaultdict(set)
     for assignment in assignments:
         if assignment.state == "accepted":
             filled_positions.add(assignment.position_id)
             accepted_profiles.add(assignment.crew_member_profile_id)
-        elif assignment.state == "created":
-            pending_profiles.add(assignment.crew_member_profile_id)
+        elif assignment.state == "created" and assignment.mission_id in staffing_mission_ids:
+            pending_positions[assignment.crew_member_profile_id][assignment.mission_id] = (
+                assignment.position_id
+            )
         elif assignment.state == "rejected" and assignment.mission_id in staffing_mission_ids:
             declines[assignment.crew_member_profile_id].add(assignment.mission_id)
 
@@ -546,8 +550,8 @@ def _matcher_inputs(
     for profile in profiles:
         member = auto_matcher.MatchCrewMember()
         member.profile = profile
-        member.has_pending_assignment = profile.id in pending_profiles
         member.has_accepted_assignment = profile.id in accepted_profiles
+        member.pending_positions = pending_positions.get(profile.id, {})
         member.declined_mission_ids = frozenset(declines.get(profile.id, ())) & open_mission_ids
         crew_members.append(member)
     return tuple(open_missions), tuple(crew_members)

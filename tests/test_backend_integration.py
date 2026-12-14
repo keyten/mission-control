@@ -746,17 +746,17 @@ def test_write_operations_reject_other_account_roles(
     assert backend.get_crew_profile(invited.token).available is True
 
 
-def test_real_matcher_coordinates_leads_after_a_crew_member_withdraws(
+def test_real_matcher_locks_crew_only_while_they_have_an_accepted_assignment(
     director, lead, create_account, register_crew
 ):
     other_lead = create_account(director, "other-lead", "mission_lead")
     withdrawn, withdrawn_profile = register_crew(director, "specialist-pilot", "pilot", navigation=5)
-    committed, committed_profile = register_crew(director, "committed-medic", "medic", radio=4)
+    _, free_medic = register_crew(director, "free-medic", "medic", radio=2)
     first = backend.create_mission(
         lead.token, (_position("pilot", navigation=3), _position("medic", radio=4))
     )
     second = backend.create_mission(
-        lead.token, (_position("pilot", navigation=5), _position("medic", radio=2))
+        other_lead.token, (_position("pilot", navigation=5), _position("medic", radio=2))
     )
     competing = backend.create_mission(
         other_lead.token, (_position("pilot", navigation=3), _position("pilot", navigation=3))
@@ -764,25 +764,36 @@ def test_real_matcher_coordinates_leads_after_a_crew_member_withdraws(
     pilot_invitation = backend.send_assignment(
         lead.token, first.id, _seat(first, "pilot"), withdrawn_profile.id
     )
+    assert backend.recommend_crew(other_lead.token, second.id) is not None
+
+    backup_invitation = backend.send_assignment(
+        other_lead.token, competing.id, _seat(competing, "pilot"), withdrawn_profile.id
+    )
+    committed, committed_profile = register_crew(director, "committed-medic", "medic", radio=4)
     medic_invitation = backend.send_assignment(
         lead.token, first.id, _seat(first, "medic"), committed_profile.id
     )
     backend.accept_assignment(withdrawn.token, pilot_invitation.id)
+    assert backend.recommend_crew(other_lead.token, second.id) is None
+
     backend.reject_assignment(withdrawn.token, pilot_invitation.id)
     backend.accept_assignment(committed.token, medic_invitation.id)
 
+    assert _statuses(backend.list_assignments(withdrawn.token)) == {
+        pilot_invitation.id: "rejected",
+        backup_invitation.id: "created",
+    }
     assert backend.recommend_crew(lead.token, first.id) is None
-    assert backend.recommend_crew(lead.token, second.id) is None
+    assert backend.recommend_crew(other_lead.token, second.id) is not None
 
     _, replacement = register_crew(director, "replacement-pilot", "pilot", navigation=3)
-    _, free_medic = register_crew(director, "free-medic", "medic", radio=2)
 
     first_plan = backend.recommend_crew(lead.token, first.id)
     assert first_plan is not None and first_plan.mission_id == first.id
     assert {
         item.position_id: item.crew_member_profile_id for item in first_plan.positions
     } == {_seat(first, "pilot"): replacement.id}
-    second_plan = backend.recommend_crew(lead.token, second.id)
+    second_plan = backend.recommend_crew(other_lead.token, second.id)
     assert second_plan is not None and second_plan.mission_id == second.id
     assert {
         item.position_id: item.crew_member_profile_id for item in second_plan.positions

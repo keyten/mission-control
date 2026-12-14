@@ -53,8 +53,8 @@ def _crew_member(
     role: str = "pilot",
     available: bool = True,
     skills: dict[str, int] | None = None,
-    has_pending_assignment: bool = False,
     has_accepted_assignment: bool = False,
+    pending_positions: dict[MissionId, PositionId] | None = None,
     declined_mission_ids: frozenset[MissionId] = frozenset(),
 ) -> MatchCrewMember:
     crew_skills = []
@@ -73,8 +73,9 @@ def _crew_member(
 
     member = MatchCrewMember()
     member.profile = profile
-    member.has_pending_assignment = has_pending_assignment
     member.has_accepted_assignment = has_accepted_assignment
+    if pending_positions is not None:
+        member.pending_positions = pending_positions
     member.declined_mission_ids = declined_mission_ids
     return member
 
@@ -126,7 +127,6 @@ def test_one_eligible_crew_member_staffs_one_mission() -> None:
         pytest.param({"role": "medic"}, id="wrong-role"),
         pytest.param({"skills": {"navigation": 4, "radio": 3}}, id="below-minimum"),
         pytest.param({"skills": {"navigation": 5}}, id="missing-required-skill"),
-        pytest.param({"has_pending_assignment": True}, id="pending-assignment"),
         pytest.param({"has_accepted_assignment": True}, id="accepted-assignment"),
     ],
 )
@@ -136,6 +136,27 @@ def test_ineligible_crew_member_is_excluded(crew_options: dict) -> None:
     crew = (_crew_member("candidate", **options),)
 
     assert auto_matcher.match((mission,), crew) == []
+
+
+def test_pending_invitation_allows_the_invited_position_and_other_missions() -> None:
+    invited = _position("invited-seat")
+    uninvited = _position("uninvited-seat", navigation=5)
+    mission = _mission("first", invited, uninvited)
+    other = _mission("other", _position("other-seat", navigation=5))
+    crew = (
+        _crew_member(
+            "invited-pilot", skills={"navigation": 5},
+            pending_positions={mission.mission_id: invited.id},
+        ),
+        _crew_member("other-pilot"),
+    )
+
+    assert _assignments(auto_matcher.match((_mission("first", invited),), crew[:1])) == {
+        "first": {"invited-seat": "invited-pilot"},
+    }
+    assert _assignments(auto_matcher.match((mission, other), crew)) == {
+        "other": {"other-seat": "invited-pilot"},
+    }
 
 
 def test_decline_excludes_the_crew_member_from_that_mission_only() -> None:

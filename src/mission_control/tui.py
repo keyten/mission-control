@@ -317,7 +317,7 @@ class Terminal:
             elif not director and mission.state in _STAFFING_STATES:
                 actions = [
                     ("Invite crew manually", partial(self._manual_assignment, mission, assignments)),
-                    ("Run Auto Matcher", partial(self._recommend_crew, mission)),
+                    ("Run Auto Matcher", partial(self._recommend_crew, mission, assignments)),
                 ]
             choice = self._menu([label for label, _ in actions])
             if choice == 0:
@@ -452,7 +452,7 @@ class Terminal:
                 )
                 self.console.print(f"Sent assignment to {candidate.username}.", markup=False)
 
-    def _recommend_crew(self, mission: Mission) -> None:
+    def _recommend_crew(self, mission: Mission, assignments: list[Assignment]) -> None:
         self.console.print("Running Auto Matcher across the organization…")
         recommendation = self.session.call(backend.recommend_crew, mission.id)
         if recommendation is None:
@@ -464,22 +464,31 @@ class Terminal:
         positions = {
             position.id: (number, position) for number, position in enumerate(mission.positions, 1)
         }
+        pending = {
+            (assignment.position_id, assignment.crew_member_profile_id)
+            for assignment in assignments if assignment.state == "created"
+        }
         table = Table("Position #", "Role", "Recommended crew", title="Auto Matcher recommendation")
         usernames = {}
+        new_invitations = []
         for entry in recommendation.positions:
             number, position = positions[entry.position_id]
             profile_id = entry.crew_member_profile_id
+            if (entry.position_id, profile_id) in pending:
+                table.add_row(str(number), Text(position.role), Text(f"{profile_id}\nInvitation pending"))
+                continue
+            new_invitations.append(entry)
             if profile_id not in usernames:
                 candidates = self.session.call(backend.list_eligible_crew, mission.id, position.id)
                 usernames.update((candidate.profile.id, candidate.username) for candidate in candidates)
             username = usernames.get(profile_id, profile_id)
             table.add_row(str(number), Text(position.role), Text(username))
         self.console.print(table)
-        if not typer.confirm("Send all recommended assignments?"):
+        if not new_invitations or not typer.confirm("Send new recommended assignments?"):
             return
 
         sent = 0
-        for entry in recommendation.positions:
+        for entry in new_invitations:
             try:
                 self.session.call(
                     backend.send_assignment, mission.id, entry.position_id,
@@ -490,7 +499,7 @@ class Terminal:
                 self.console.print(f"Position {number}  {error}", style="red", markup=False)
             else:
                 sent += 1
-        self.console.print(f"Sent {sent} of {len(recommendation.positions)} recommended assignments.")
+        self.console.print(f"Sent {sent} of {len(new_invitations)} recommended assignments.")
 
     def _crew_profile(self) -> None:
         while True:

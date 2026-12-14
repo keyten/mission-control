@@ -26,9 +26,9 @@ class MatchMission:
 
 class MatchCrewMember:
     profile: CrewMemberProfile
-    has_pending_assignment: bool
     has_accepted_assignment: bool
     declined_mission_ids: frozenset[MissionId]
+    pending_positions: dict[MissionId, PositionId] | None = None
 
 
 type _Skills = dict[SkillName, int | float]
@@ -48,6 +48,7 @@ class _Person:
     role: CrewRole
     skills: _Skills
     declined: frozenset[MissionId]
+    pending_positions: dict[MissionId, PositionId]
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,25 +174,32 @@ def _snapshot_people(
         seen.add(profile.id)
 
         available = profile.available
-        pending = member.has_pending_assignment
         accepted = member.has_accepted_assignment
-        if not all(isinstance(flag, bool) for flag in (available, pending, accepted)):
-            raise ValueError("Crew availability and assignment flags must be booleans")
+        if not isinstance(available, bool) or not isinstance(accepted, bool):
+            raise ValueError("Crew availability and accepted assignment flag must be booleans")
         if isinstance(member.declined_mission_ids, (str, bytes)):
             raise ValueError("Declined mission IDs must be a collection of IDs")
         declined = frozenset(member.declined_mission_ids)
         for mission_id in declined:
             _validate_name(mission_id, "Declined mission ID")
+        pending_positions = dict(member.pending_positions or {})
+        for mission_id, position_id in pending_positions.items():
+            _validate_name(mission_id, "Pending invitation mission ID")
+            _validate_name(position_id, "Pending invitation position ID")
         skills = _skill_map((skill.skill_name, skill.value) for skill in profile.skills)
-        if available and not (pending or accepted):
-            people[profile.id] = _Person(profile.role, skills, declined)
+        if available and not accepted:
+            people[profile.id] = _Person(profile.role, skills, declined, pending_positions)
     return people
 
 
-def _is_eligible(mission_id: MissionId, slot: _Slot, person: _Person) -> bool:
+def _is_eligible(
+    mission_id: MissionId, position_id: PositionId, slot: _Slot, person: _Person
+) -> bool:
+    invited_position = person.pending_positions.get(mission_id)
     return (
         slot.role == person.role
         and mission_id not in person.declined
+        and (invited_position is None or invited_position == position_id)
         and all(
             name in person.skills and person.skills[name] >= minimum
             for name, minimum in slot.minimums.items()
@@ -218,7 +226,7 @@ def _prepare(
             position_id: tuple(
                 person_id
                 for person_id in by_role.get(slot.role, ())
-                if _is_eligible(mission_id, slot, people[person_id])
+                if _is_eligible(mission_id, position_id, slot, people[person_id])
             )
             for position_id, slot in sorted(slots[mission_id].items())
         }
@@ -267,7 +275,11 @@ def _validate_schedule(problem: _Problem, schedule: _Schedule) -> None:
         for position_id, person_id in team.items():
             person = problem.people.get(person_id)
             slot = problem.slots[mission_id][position_id]
-            if person is None or person_id in used or not _is_eligible(mission_id, slot, person):
+            if (
+                person is None
+                or person_id in used
+                or not _is_eligible(mission_id, position_id, slot, person)
+            ):
                 raise RuntimeError(
                     f"Invalid crew assignment for {mission_id}, position {position_id}"
                 )

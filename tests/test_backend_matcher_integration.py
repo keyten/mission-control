@@ -173,16 +173,14 @@ def test_matcher_receives_full_profiles_availability_commitments_and_prior_decli
     assert declined.profile.available is False
     assert declined.declined_mission_ids == {scenario.requested.id, scenario.other_lead_mission.id}
 
-    for name, pending, accepted in (
-        ("busy", True, True),
-        ("invited", True, False),
-        ("free_pilot", False, False),
-        ("free_medic", False, False),
-        ("declined", False, False),
-    ):
+    pending_positions = {
+        "busy": {scenario.other_lead_mission.id: scenario.other_lead_mission.positions["pilot"]},
+        "invited": {scenario.requested.id: scenario.requested.positions["medic"]},
+    }
+    for name in scenario.profiles:
         member = by_id[scenario.profiles[name]]
-        assert member.has_pending_assignment is pending, name
-        assert member.has_accepted_assignment is accepted, name
+        assert member.pending_positions == pending_positions.get(name, {}), name
+        assert member.has_accepted_assignment is (name == "busy"), name
         if name != "declined":
             assert member.profile.available is True, name
             assert member.declined_mission_ids == frozenset(), name

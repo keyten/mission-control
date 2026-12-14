@@ -399,14 +399,18 @@ def test_cli_creates_and_staffs_mission_through_configured_approval_steps(cli_da
     lead = _run_cli(
         "1", "lead", _PASSWORD,
         "3", "1", "3", "2", "", "y",  # Create a pilot position and a medic position.
-        "2", "1", "2", "n",            # Review the recommendation and return without sending.
-        "2", "y",                      # Run Auto Matcher again and send both invitations.
+        "2", "1", "1", "2", "1", "y",  # Open the mission and invite the medic manually.
+        "2", "n",                      # Review the recommendation and return without sending.
+        "2", "y",                      # Send the pilot invitation through Auto Matcher.
+        "2",                          # Both recommendations now have pending invitations.
         "0", "2", "3", "0", "4", "0",  # Filter the mission list to Pending assignments.
     )
     assert "navigation >= 3" in lead
     assert "Auto Matcher recommendation" in lead
     assert "pilot-account" in lead and "medic-account" in lead
-    assert lead.count("Sent 2 of 2 recommended assignments.") == 1
+    assert "Invitation pending" in lead
+    assert lead.count("Sent 1 of 1 recommended assignments.") == 1
+    assert lead.count("Send new recommended assignments?") == 2
     assert "My missions (Pending assignments)" in lead
 
     for username in ("pilot-account", "medic-account"):
@@ -455,13 +459,14 @@ def test_cli_manual_staffing_decline_withdraw_and_reject_mission(cli_database):
         "3", "1", "", "2", "", "y",  # Create a mission with two positions.
         "2", "1",                     # Open the mission.
         "1", "2", "1", "y",           # Invite the medic.
-        "2",                          # The pending medic invitation rules out a complete recommendation.
+        "2", "n",                     # Review the recommendation with the pending medic invitation.
         "1", "1", "1", "y",           # Invite each pilot to the same position.
         "1", "1", "1", "y",
         "1", "1", "1", "y",
         "0", "0", "4", "0",
     )
-    assert "Auto Matcher found no recommendation for this mission." in lead
+    assert "Auto Matcher recommendation" in lead
+    assert "Invitation pending" in lead
     assert "Eligible crew" in lead
     for username in (*pilots, "medic"):
         assert f"Sent assignment to {username}." in lead
