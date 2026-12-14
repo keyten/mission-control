@@ -16,6 +16,12 @@ uv uses the Python 3.12 version pin in `.python-version` and installs it if need
 
 The lockfile includes prebuilt OR-Tools wheels for Windows x86-64, macOS on Intel and Apple silicon, and glibc-based Linux x86-64 and ARM64. See the [OR-Tools release files](https://pypi.org/project/ortools/9.15.6755/#files).
 
+## Backend authentication
+
+Set `MISSION_CONTROL_JWT_SECRET` in the backend process environment to a stable, randomly generated secret of at least 32 bytes. For example, generate a value with `uv run --no-sync python -c "import secrets; print(secrets.token_urlsafe(32))"`. Changing the secret invalidates previously issued tokens.
+
+`signup_director` and `signin` return a token pair. Pass its `access_token` as the first argument to protected backend functions. Access tokens expire after 15 minutes. Pass the `refresh_token` to `refresh_access_token` to get another access token. The same refresh token can be used until its seven-day expiry.
+
 ## Run tests
 
 ```sh

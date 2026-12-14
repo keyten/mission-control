@@ -1,11 +1,13 @@
 """Persistence interfaces for the Mission Control prototype."""
 
+import json
 import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 from types import TracebackType
-from typing import NewType
+from typing import NewType, cast
+from uuid import uuid4
 
 from .migrations import migrate
 from .models import (
@@ -95,7 +97,26 @@ def transaction(
 
 
 def create_organization(tx: Transaction, settings: OrganizationSettings) -> Organization:
-    ...
+    organization = Organization()
+    organization.id = OrganizationId(str(uuid4()))
+    organization.settings = settings
+    tx.connection.execute(
+        """
+        INSERT INTO organizations (id, crew_size, crew_roles, approval_steps, available_skills)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            organization.id,
+            settings.crew_size,
+            json.dumps(settings.crew_roles),
+            json.dumps(settings.approval_steps),
+            json.dumps([
+                {"name": skill.name, "min_value": skill.min_value, "max_value": skill.max_value}
+                for skill in settings.available_skills
+            ]),
+        ),
+    )
+    return organization
 
 
 def get_organization(tx: Transaction, organization_id: OrganizationId) -> Organization | None:
@@ -109,11 +130,32 @@ def create_user(
     username: str,
     password_hash: PasswordHash,
 ) -> User:
-    ...
+    user_id = UserId(str(uuid4()))
+    tx.connection.execute(
+        """
+        INSERT INTO users (id, organization_id, role, username, password_hash)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (user_id, organization_id, role, username, password_hash),
+    )
+    return _user_from_row(user_id, organization_id, role, username)
+
+
+def _user_from_row(user_id: str, organization_id: str, role: str, username: str) -> User:
+    user = User()
+    user.id = UserId(user_id)
+    user.organization_id = OrganizationId(organization_id)
+    user.role = cast(UserRole, role)
+    user.username = username
+    return user
 
 
 def get_user(tx: Transaction, organization_id: OrganizationId, user_id: UserId) -> User | None:
-    ...
+    row = tx.connection.execute(
+        "SELECT id, organization_id, role, username FROM users WHERE organization_id = ? AND id = ?",
+        (organization_id, user_id),
+    ).fetchone()
+    return _user_from_row(*row) if row is not None else None
 
 
 def list_users(
@@ -123,7 +165,17 @@ def list_users(
 
 
 def get_credentials(tx: Transaction, username: str) -> StoredCredentials | None:
-    ...
+    row = tx.connection.execute(
+        "SELECT id, organization_id, role, username, password_hash FROM users WHERE username = ?",
+        (username,),
+    ).fetchone()
+    if row is None:
+        return None
+    user_id, organization_id, role, stored_username, password_hash = row
+    credentials = StoredCredentials()
+    credentials.user = _user_from_row(user_id, organization_id, role, stored_username)
+    credentials.password_hash = PasswordHash(password_hash)
+    return credentials
 
 
 def create_crew_profile(

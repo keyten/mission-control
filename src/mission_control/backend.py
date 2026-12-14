@@ -1,7 +1,20 @@
-"""Token-first Python API for Mission Control. All operations are stubs."""
+"""Token-first Python API for Mission Control."""
 
-from typing import NewType
+import os
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from functools import wraps
+from hashlib import pbkdf2_hmac
+from hmac import compare_digest
+from secrets import token_bytes
+from typing import Concatenate, Literal, NewType
+from uuid import uuid4
 
+import jwt
+
+from . import db
 from .db import PasswordHash, Transaction
 from .models import (
     Assignment,
@@ -27,6 +40,20 @@ from .models import (
 )
 
 AccessToken = NewType("AccessToken", str)
+RefreshToken = NewType("RefreshToken", str)
+JWT_SECRET_ENV = "MISSION_CONTROL_JWT_SECRET"
+
+_JWT_ALGORITHM = "HS256"
+_ACCESS_TOKEN_LIFETIME = timedelta(minutes=15)
+_REFRESH_TOKEN_LIFETIME = timedelta(days=7)
+_USER_ROLES = ("director", "mission_lead", "crew_member")
+_PASSWORD_ITERATIONS = 600_000
+_PASSWORD_HASH_SCHEME = f"pbkdf2-sha256:{_PASSWORD_ITERATIONS}"
+_PASSWORD_SALT_SIZE = 16
+_PASSWORD_DIGEST_SIZE = 32
+_DUMMY_PASSWORD_HASH = PasswordHash(
+    f"{_PASSWORD_HASH_SCHEME}${bytes(_PASSWORD_SALT_SIZE).hex()}${bytes(_PASSWORD_DIGEST_SIZE).hex()}"
+)
 
 
 class BackendError(Exception):
@@ -34,7 +61,7 @@ class BackendError(Exception):
 
 
 class AuthenticationError(BackendError):
-    """The credentials or access token are invalid."""
+    """The credentials or token are invalid."""
 
 
 class AuthorizationError(BackendError):
@@ -62,61 +89,234 @@ class AuthContext:
     role: UserRole
 
 
+@dataclass(frozen=True)
+class TokenPair:
+    access_token: AccessToken
+    refresh_token: RefreshToken
+
+
+_AUTH_CONTEXT: ContextVar[AuthContext | None] = ContextVar("auth_context", default=None)
+
+
+def _is_text(value: object) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _validate_credentials(username: str, password: str) -> None:
+    if not _is_text(username) or not _is_text(password):
+        raise ValidationError("Username and password must be nonblank text")
+
+
+def _validate_names(names: object, field: str) -> None:
+    if not isinstance(names, (tuple, list)) or any(not _is_text(name) for name in names):
+        raise ValidationError(f"{field} must be a sequence of nonblank names")
+    if len(set(names)) != len(names):
+        raise ValidationError(f"{field} must contain distinct names")
+
+
+def _validate_organization_settings(settings: OrganizationSettings) -> None:
+    crew_size = getattr(settings, "crew_size", None)
+    if type(crew_size) is not int or not 0 < crew_size <= 2**63 - 1:
+        raise ValidationError("Crew size must be a positive integer within SQLite's integer range")
+    _validate_names(getattr(settings, "crew_roles", None), "Crew roles")
+    _validate_names(getattr(settings, "approval_steps", None), "Approval steps")
+
+    skills = getattr(settings, "available_skills", None)
+    if not isinstance(skills, (tuple, list)):
+        raise ValidationError("Available skills must be a sequence of skill definitions")
+    _validate_names([getattr(skill, "name", None) for skill in skills], "Skill names")
+    for skill in skills:
+        minimum = getattr(skill, "min_value", None)
+        maximum = getattr(skill, "max_value", None)
+        if type(minimum) is not int or type(maximum) is not int or minimum > maximum:
+            raise ValidationError("Skill bounds must be integers with minimum at most maximum")
+
+
+def _require_available_username(tx: Transaction, username: str) -> None:
+    if db.get_credentials(tx, username) is not None:
+        raise ConflictError("Username is already registered")
+
+
 def signup_director(
     username: str, password: str, settings: OrganizationSettings
-) -> AccessToken:
-    # Validate the credentials, crew size, roles, integer skill ranges, and ordered approval steps.
-    # Hash the password and create the organization and its sole director in one transaction.
-    # Issue a token for the new director after the transaction commits.
-    ...
+) -> TokenPair:
+    _validate_credentials(username, password)
+    _validate_organization_settings(settings)
+    _jwt_signing_key()  # Check configuration before committing the new account.
+    password_hash = _hash_password(password)
+    with db.transaction(write=True) as tx:
+        _require_available_username(tx, username)
+        organization = db.create_organization(tx, settings)
+        user = db.create_user(tx, organization.id, "director", username, password_hash)
+    return _issue_token_pair(user)
 
 
-def signin(username: str, password: str) -> AccessToken:
-    # Look up the account by its globally unique username.
-    # Verify the password and reject invalid credentials with AuthenticationError.
-    # Issue a token for the authenticated user.
-    ...
+def signin(username: str, password: str) -> TokenPair:
+    if not _is_text(username) or not _is_text(password):
+        raise AuthenticationError("Invalid username or password")
+    with db.transaction() as tx:
+        credentials = db.get_credentials(tx, username)
+    # Keep the password verification workload even when the account is absent.
+    password_hash = credentials.password_hash if credentials else _DUMMY_PASSWORD_HASH
+    if not _verify_password(password, password_hash) or credentials is None:
+        raise AuthenticationError("Invalid username or password")
+    return _issue_token_pair(credentials.user)
+
+
+def refresh_access_token(refresh_token: RefreshToken) -> AccessToken:
+    """Issue fresh access for the current account represented by a valid refresh token."""
+    return _issue_token(_verify_token_account(refresh_token, "refresh"))
+
+
+def _password_digest(password: str, salt: bytes) -> bytes:
+    return pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS)
 
 
 def _hash_password(password: str) -> PasswordHash:
-    # Produce a salted password hash suitable for storage.
-    ...
+    salt = token_bytes(_PASSWORD_SALT_SIZE)
+    digest = _password_digest(password, salt)
+    return PasswordHash(f"{_PASSWORD_HASH_SCHEME}${salt.hex()}${digest.hex()}")
 
 
 def _verify_password(password: str, password_hash: PasswordHash) -> bool:
-    # Check the supplied password against the stored hash and return whether it matches.
-    ...
+    try:
+        scheme, salt_hex, digest_hex = password_hash.split("$")
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except ValueError:
+        return False
+    if (
+        scheme != _PASSWORD_HASH_SCHEME
+        or len(salt) != _PASSWORD_SALT_SIZE
+        or len(expected) != _PASSWORD_DIGEST_SIZE
+    ):
+        return False
+    return compare_digest(_password_digest(password, salt), expected)
+
+
+def _jwt_signing_key() -> bytes:
+    secret = os.environ.get(JWT_SECRET_ENV, "")
+    key = secret.encode("utf-8")
+    if not secret.strip() or len(key) < 32:
+        raise RuntimeError(f"Set {JWT_SECRET_ENV} to a secret of at least 32 bytes")
+    return key
+
+
+def _encode_token(user: User, token_type: Literal["access", "refresh"], lifetime: timedelta) -> str:
+    now = datetime.now(UTC)
+    return jwt.encode(
+        {
+            "sub": user.id,
+            "organization_id": user.organization_id,
+            "role": user.role,
+            "token_type": token_type,
+            "iat": now,
+            "exp": now + lifetime,
+            "jti": str(uuid4()),
+        },
+        _jwt_signing_key(),
+        algorithm=_JWT_ALGORITHM,
+    )
 
 
 def _issue_token(user: User) -> AccessToken:
-    # Sign a JWT containing the user ID, organization ID, role, and expiry.
-    ...
+    return AccessToken(_encode_token(user, "access", _ACCESS_TOKEN_LIFETIME))
+
+
+def _issue_token_pair(user: User) -> TokenPair:
+    return TokenPair(
+        _issue_token(user),
+        RefreshToken(_encode_token(user, "refresh", _REFRESH_TOKEN_LIFETIME)),
+    )
+
+
+def _verify_token_account(token: str, token_type: Literal["access", "refresh"]) -> User:
+    key = _jwt_signing_key()
+    try:
+        claims = jwt.decode(
+            token,
+            key,
+            algorithms=[_JWT_ALGORITHM],
+            options={"require": ["sub", "organization_id", "role", "token_type", "exp"]},
+        )
+    except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError) as error:
+        raise AuthenticationError("Invalid or expired token") from error
+
+    user_id = claims["sub"]
+    organization_id = claims["organization_id"]
+    role = claims["role"]
+    if (
+        claims["token_type"] != token_type
+        or type(claims["exp"]) not in (int, float)
+        or not _is_text(user_id)
+        or not _is_text(organization_id)
+        or role not in _USER_ROLES
+    ):
+        raise AuthenticationError("Invalid token claims")
+
+    with db.transaction() as tx:
+        user = db.get_user(tx, OrganizationId(organization_id), UserId(user_id))
+    if user is None or (user.id, user.organization_id, user.role) != (user_id, organization_id, role):
+        raise AuthenticationError("Token does not match the current account")
+    return user
 
 
 def _authenticate(token: AccessToken) -> AuthContext:
-    # Verify the JWT signature, expiry, and required claims.
-    # Look up the user in the claimed organization and verify their role against the stored account.
-    # Return the verified user, role, and organization as an AuthContext.
-    ...
+    user = _verify_token_account(token, "access")
+    context = AuthContext()
+    context.user_id = user.id
+    context.organization_id = user.organization_id
+    context.role = user.role
+    return context
 
 
 def _current_auth() -> AuthContext:
-    # Read the verified context bound to the current call by the role decorator.
-    # Raise AuthenticationError if the call has no authorization context.
-    ...
+    context = _AUTH_CONTEXT.get()
+    if context is None:
+        raise AuthenticationError("No authenticated call is active")
+    return context
 
 
 class _RequireRole:
     def __init__(self, *allowed_roles: UserRole) -> None:
-        # Retain the roles allowed to call methods in the feature group.
-        ...
+        self._allowed_roles = frozenset(allowed_roles)
 
     def __call__[Features](self, features: type[Features]) -> type[Features]:
-        # Wrap every public operation in the group while preserving its token-first signature.
-        # Authenticate the token and require an allowed role and verified organization membership.
-        # Bind that organization to the call. All resource lookups use the bound organization.
-        # Call the operation and clear the context on success or error.
-        return features  # Keep the signature scaffold importable until wrapping is implemented.
+        for name, operation in vars(features).items():
+            if not name.startswith("_") and isinstance(operation, staticmethod):
+                setattr(features, name, staticmethod(self._protect(operation.__func__)))
+        return features
+
+    def _protect[**Parameters, Result](
+        self, operation: Callable[Concatenate[AccessToken, Parameters], Result]
+    ) -> Callable[Concatenate[AccessToken, Parameters], Result]:
+        @wraps(operation)
+        def protected(token: AccessToken, *args: Parameters.args, **kwargs: Parameters.kwargs) -> Result:
+            context = _authenticate(token)
+            if context.role not in self._allowed_roles:
+                raise AuthorizationError("This account role cannot call the operation")
+            previous = _AUTH_CONTEXT.set(context)
+            try:
+                return operation(token, *args, **kwargs)
+            finally:
+                _AUTH_CONTEXT.reset(previous)
+
+        return protected
+
+
+def _create_organization_account(username: str, password: str, role: UserRole) -> User:
+    auth = _current_auth()
+    _validate_credentials(username, password)
+    password_hash = _hash_password(password)
+    with db.transaction(write=True) as tx:
+        _require_available_username(tx, username)
+        return db.create_user(tx, auth.organization_id, role, username, password_hash)
 
 
 @_RequireRole("director", "mission_lead", "crew_member")
@@ -131,15 +331,11 @@ class _OrganizationFeatures:
 class _DirectorFeatures:
     @staticmethod
     def create_mission_lead(token: AccessToken, username: str, password: str) -> User:
-        # Validate the new credentials, require a unique username, and hash the password.
-        # Create and return a mission lead account in the director's organization.
-        ...
+        return _create_organization_account(username, password, "mission_lead")
 
     @staticmethod
     def create_crew_member(token: AccessToken, username: str, password: str) -> User:
-        # Validate the new credentials, require a unique username, and hash the password.
-        # Create and return a crew member account in the director's organization.
-        ...
+        return _create_organization_account(username, password, "crew_member")
 
     @staticmethod
     def list_users(token: AccessToken, *, role: UserRole | None = None) -> list[User]:
