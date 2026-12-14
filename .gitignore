@@ -152,6 +152,7 @@ activemq-data/
 # Environments
 .env
 .env.mission-control
+.env.mission-control.*.tmp
 .envrc
 .venv
 env/

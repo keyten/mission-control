@@ -1,24 +1,20 @@
 # mission-control
 
-## Run locally
+## Install locally
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run these commands from the project directory.
+Run this command from the project directory after installing uv. [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
 
 ```sh
-uv sync --locked
-uv run --no-sync python scripts/setup_local.py
-uv run --no-sync --env-file .env.mission-control mission-control doctor
+uv run --locked --no-dev python scripts/setup_local.py
 ```
 
-`uv sync --locked` installs the project and its locked dependencies. The setup script creates `db.sqlite3` in the project directory, applies pending migrations, and writes the database path to `MISSION_CONTROL_DB_PATH` in `.env.mission-control`. Rerun setup to apply new migrations to the same database.
+This installs the project and its locked dependencies, creates or migrates `db.sqlite3`, and saves the database path and a generated JWT signing secret in the ignored `.env.mission-control` file. Rerunning setup applies pending migrations and keeps the saved secret so existing sessions remain valid.
 
-uv uses the Python 3.12 version pin in `.python-version` and installs it if needed. SQLite is included with Python through `sqlite3` and requires no database server. The `doctor` command checks SQLite in memory and solves a small OR-Tools CP-SAT model.
+uv uses the Python 3.12 version pin in `.python-version` and installs it if needed. SQLite is included with Python through `sqlite3` and requires no database server.
 
 The lockfile includes prebuilt OR-Tools wheels for Windows x86-64, macOS on Intel and Apple silicon, and glibc-based Linux x86-64 and ARM64. See the [OR-Tools release files](https://pypi.org/project/ortools/9.15.6755/#files).
 
 ## Open the terminal interface
-
-Set `MISSION_CONTROL_JWT_SECRET` to a stable, randomly generated secret of at least 32 bytes. Generate a value with `uv run --no-sync python -c "import secrets; print(secrets.token_urlsafe(32))"` and add it to the ignored `.env.mission-control` file as `MISSION_CONTROL_JWT_SECRET=<generated value>`. Keep the same value between runs so existing sessions remain valid.
 
 ```sh
 uv run --no-sync --env-file .env.mission-control mission-control
