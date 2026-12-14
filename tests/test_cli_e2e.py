@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sysconfig
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 
 import jwt
@@ -12,6 +13,7 @@ import pytest
 
 from mission_control import backend, db
 from mission_control.cli_session import SESSION_PATH_ENV
+from mission_control.models import CrewMemberProfile, Mission, PositionRequirements
 
 _PASSWORD = "test-flight-password"
 _SIGNING_KEY = "mission-control-cli-test-only-signing-key"
@@ -205,6 +207,171 @@ def test_role_menus_and_data_are_scoped_to_the_signed_in_account(cli_database):
     assert "external-assignment" not in crew
     assert "List my missions" not in crew
     assert "Create mission lead" not in crew
+
+
+@pytest.fixture
+def cli_access_token(cli_database, tmp_path, monkeypatch):
+    def sign_in(username: str) -> backend.AccessToken:
+        session = tmp_path / f"{username}-session.sqlite3"
+        with monkeypatch.context() as env:
+            env.setenv(SESSION_PATH_ENV, str(session))
+            output = _run_cli("1", username, _PASSWORD, "0")
+        assert f"{username}  |  " in output
+        tokens = _saved_tokens(session)
+        assert tokens is not None
+        return backend.AccessToken(tokens[0])
+
+    return sign_in
+
+
+@dataclass(frozen=True)
+class _StaffingScenario:
+    director: backend.AccessToken
+    lead: backend.AccessToken
+    crew: backend.AccessToken
+    mission: Mission
+    profile: CrewMemberProfile
+
+
+@pytest.fixture
+def create_staffing_scenario(cli_access_token):
+    def create(name: str, *, director: backend.AccessToken | None = None) -> _StaffingScenario:
+        if director is None:
+            username = f"{name}-director"
+            _signup(username, "6")
+            director = cli_access_token(username)
+
+        lead_user = backend.create_mission_lead(director, f"{name}-lead", _PASSWORD)
+        lead = cli_access_token(lead_user.username)
+        crew_user = backend.create_crew_member(director, f"{name}-crew", _PASSWORD)
+        crew = cli_access_token(crew_user.username)
+        position = PositionRequirements()
+        position.role = "pilot"
+        position.min_skills = ()
+        mission = backend.create_mission(lead, (position,))
+        profile = backend.create_crew_profile(crew, "pilot", (), available=True)
+        return _StaffingScenario(director, lead, crew, mission, profile)
+
+    return create
+
+
+def test_cli_accounts_cannot_call_other_roles_operations(create_staffing_scenario):
+    flight = create_staffing_scenario("flight")
+    # The terminal only lists allowed actions. Use its session tokens at the backend boundary.
+    for owner, operation, args in (
+        (flight.director, backend.list_users, ()),
+        (flight.director, backend.create_crew_member, ("unexpected-crew", _PASSWORD)),
+        (flight.lead, backend.list_missions, ()),
+        (flight.lead, backend.create_mission, (flight.mission.positions,)),
+        (flight.crew, backend.get_crew_profile, ()),
+        (flight.crew, backend.set_availability, (False,)),
+    ):
+        for caller in (flight.director, flight.lead, flight.crew):
+            if caller != owner:
+                with pytest.raises(backend.AuthorizationError):
+                    operation(caller, *args)
+
+    assert {user.username for user in backend.list_users(flight.director)} == {
+        "flight-director", "flight-lead", "flight-crew",
+    }
+    assert [mission.id for mission in backend.list_missions(flight.lead)] == [flight.mission.id]
+    assert backend.get_crew_profile(flight.crew).available
+
+
+def test_cli_accounts_cannot_use_ids_of_peers_in_the_same_organization(create_staffing_scenario):
+    flight = create_staffing_scenario("flight")
+    peer = create_staffing_scenario("peer", director=flight.director)
+    peer_position = peer.mission.positions[0].id
+    invitation = backend.send_assignment(peer.lead, peer.mission.id, peer_position, peer.profile.id)
+    assert backend.get_organization_mission(flight.director, peer.mission.id).id == peer.mission.id
+
+    for operation in (backend.get_mission, backend.list_mission_assignments, backend.recommend_crew):
+        with pytest.raises(backend.NotFoundError):
+            operation(flight.lead, peer.mission.id)
+    with pytest.raises(backend.NotFoundError):
+        backend.list_eligible_crew(flight.lead, peer.mission.id, peer_position)
+    with pytest.raises(backend.NotFoundError):
+        backend.send_assignment(flight.lead, peer.mission.id, peer_position, flight.profile.id)
+
+    for operation in (
+        backend.get_assigned_mission, backend.accept_assignment, backend.reject_assignment,
+    ):
+        with pytest.raises(backend.NotFoundError):
+            operation(flight.crew, invitation.id)
+
+    assert backend.list_assignments(flight.crew) == []
+    (saved,) = backend.list_mission_assignments(peer.lead, peer.mission.id)
+    assert (saved.id, saved.state) == (invitation.id, "created")
+    assert backend.get_assigned_mission(peer.crew, invitation.id).id == peer.mission.id
+    assert backend.accept_assignment(peer.crew, invitation.id).state == "accepted"
+
+
+def test_cli_accounts_cannot_use_known_ids_from_another_organization(create_staffing_scenario):
+    flight = create_staffing_scenario("flight")
+    foreign = create_staffing_scenario("foreign")
+    local_position = flight.mission.positions[0].id
+    foreign_position = foreign.mission.positions[0].id
+
+    with pytest.raises(backend.NotFoundError):
+        backend.get_mission(flight.lead, foreign.mission.id)
+    with pytest.raises(backend.NotFoundError):
+        backend.send_assignment(
+            flight.lead, foreign.mission.id, foreign_position, foreign.profile.id
+        )
+    with pytest.raises(backend.NotFoundError):
+        backend.list_eligible_crew(flight.lead, flight.mission.id, foreign_position)
+    with pytest.raises(backend.NotFoundError):
+        backend.send_assignment(flight.lead, flight.mission.id, local_position, foreign.profile.id)
+
+    candidates = backend.list_eligible_crew(flight.lead, flight.mission.id, local_position)
+    assert [candidate.profile.id for candidate in candidates] == [flight.profile.id]
+    recommendation = backend.recommend_crew(flight.lead, flight.mission.id)
+    assert recommendation is not None
+    (pick,) = recommendation.positions
+    assert pick.crew_member_profile_id == flight.profile.id
+    backend.set_availability(flight.crew, False)
+    assert backend.recommend_crew(flight.lead, flight.mission.id) is None
+    assert backend.list_mission_assignments(flight.lead, flight.mission.id) == []
+    assert backend.get_mission(flight.lead, flight.mission.id).state == "created"
+
+    invitation = backend.send_assignment(
+        foreign.lead, foreign.mission.id, foreign_position, foreign.profile.id
+    )
+    for operation in (
+        backend.get_assigned_mission, backend.accept_assignment, backend.reject_assignment,
+    ):
+        with pytest.raises(backend.NotFoundError):
+            operation(flight.crew, invitation.id)
+    assert backend.accept_assignment(foreign.crew, invitation.id).state == "accepted"
+
+    for operation in (
+        backend.get_organization_mission, backend.list_organization_mission_assignments,
+        backend.approve_mission, backend.reject_mission,
+    ):
+        with pytest.raises(backend.NotFoundError):
+            operation(flight.director, foreign.mission.id)
+
+    persisted = backend.get_organization_mission(foreign.director, foreign.mission.id)
+    assert persisted.state == "pending_approval"
+    (saved,) = backend.list_organization_mission_assignments(foreign.director, foreign.mission.id)
+    assert (saved.id, saved.state) == (invitation.id, "accepted")
+
+
+def test_cli_rejects_saved_tokens_in_the_wrong_slots(cli_database):
+    session = cli_database
+    output = _signup("flight-director")
+    assert "flight-director  |  Director" in output
+
+    with closing(sqlite3.connect(session)) as connection, connection:
+        connection.execute(
+            "UPDATE session SET access_token = refresh_token, refresh_token = access_token"
+        )
+
+    restored = _run_cli("0")
+    assert "Your saved session expired or is no longer valid." in restored
+    assert "Sign in" in restored
+    assert "Create mission lead" not in restored
+    assert _saved_tokens(session) is None
 
 
 def test_cli_creates_and_staffs_mission_through_configured_approval_steps(cli_database):
