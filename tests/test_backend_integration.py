@@ -233,7 +233,7 @@ def test_mission_moves_from_creation_through_staffing_to_director_approval(
         for position in mission.positions
     } == {("pilot", (("navigation", 3),)), ("medic", (("radio", 2),))}
     with pytest.raises(backend.ConflictError):
-        backend.approve_mission(director, mission.id)
+        backend.approve_mission(director, mission.id, 0)
 
     pilot_seat = _seat(mission, "pilot")
     pilot_invite = backend.send_assignment(lead.token, mission.id, pilot_seat, pilot_profile.id)
@@ -274,7 +274,7 @@ def test_mission_moves_from_creation_through_staffing_to_director_approval(
         backend.set_availability(pilot.token, False)
     assert backend.get_crew_profile(pilot.token).available is True
 
-    approved = backend.approve_mission(director, mission.id)
+    approved = backend.approve_mission(director, mission.id, 0)
     assert (approved.id, approved.state, approved.approval_step) == (mission.id, "approved", None)
     assert backend.get_mission(lead.token, mission.id).state == "approved"
     assert _statuses(backend.list_mission_assignments(lead.token, mission.id)) == (
@@ -282,8 +282,7 @@ def test_mission_moves_from_creation_through_staffing_to_director_approval(
     )
     assert [item.id for item in backend.list_missions(lead.token, state="approved")] == [mission.id]
     assert backend.list_organization_missions(director, state="pending_approval") == []
-    with pytest.raises(backend.ConflictError):
-        backend.approve_mission(director, mission.id)
+    assert backend.approve_mission(director, mission.id, 0).state == "approved"
 
 
 @pytest.fixture
@@ -308,8 +307,10 @@ def test_director_must_complete_each_configured_approval_step_in_order(staff_mis
     initial = backend.get_mission(lead.token, mission.id)
     assert (initial.state, initial.approval_step) == ("pending_approval", None)
 
-    for step in ("technical", "safety", "budget"):
-        advanced = backend.approve_mission(director, mission.id)
+    for index, step in enumerate(("technical", "safety", "budget")):
+        advanced = backend.approve_mission(director, mission.id, index)
+        retry = backend.approve_mission(director, mission.id, index)
+        assert (retry.state, retry.approval_step) == ("pending_approval", step)
         assert (advanced.id, advanced.state, advanced.approval_step) == (
             mission.id, "pending_approval", step
         )
@@ -317,15 +318,35 @@ def test_director_must_complete_each_configured_approval_step_in_order(staff_mis
         assert (persisted.state, persisted.approval_step) == ("pending_approval", step)
         assert backend.list_missions(lead.token, state="approved") == []
 
-    approved = backend.approve_mission(director, mission.id)
+    approved = backend.approve_mission(director, mission.id, 3)
+    assert backend.approve_mission(director, mission.id, 3).state == "approved"
+    with pytest.raises(backend.ConflictError):
+        backend.approve_mission(director, mission.id, 0)
     assert (approved.state, approved.approval_step) == ("approved", None)
     persisted = backend.get_mission(lead.token, mission.id)
     assert (persisted.state, persisted.approval_step) == ("approved", None)
 
 
+def test_approval_rejects_invalid_skipped_and_stale_targets(staff_mission):
+    director, lead, _, mission, _ = staff_mission()
+    for invalid in (-1, 4, False, 0.0, "0", None):
+        with pytest.raises(backend.ValidationError):
+            backend.approve_mission(director, mission.id, invalid)
+    for skipped in (1, 3):
+        with pytest.raises(backend.ConflictError):
+            backend.approve_mission(director, mission.id, skipped)
+    assert backend.get_mission(lead.token, mission.id).approval_step is None
+
+    backend.approve_mission(director, mission.id, 0)
+    backend.approve_mission(director, mission.id, 1)
+    with pytest.raises(backend.ConflictError):
+        backend.approve_mission(director, mission.id, 0)
+    assert backend.get_mission(lead.token, mission.id).approval_step == "safety"
+
+
 def test_director_can_reject_during_review_and_release_accepted_crew(staff_mission):
     director, lead, pilot, mission, invite = staff_mission()
-    assert backend.approve_mission(director, mission.id).approval_step == "technical"
+    assert backend.approve_mission(director, mission.id, 0).approval_step == "technical"
 
     rejected = backend.reject_mission(director, mission.id)
 
@@ -337,15 +358,15 @@ def test_director_can_reject_during_review_and_release_accepted_crew(staff_missi
     }
     assert backend.set_availability(pilot.token, False).available is False
     with pytest.raises(backend.ConflictError):
-        backend.approve_mission(director, mission.id)
+        backend.approve_mission(director, mission.id, 0)
 
 
 def test_mission_lead_cannot_approve_or_reject_their_own_staffed_mission(staff_mission):
     director, lead, _, mission, _ = staff_mission()
 
-    for decide in (backend.approve_mission, backend.reject_mission):
+    for decide, args in ((backend.approve_mission, (0,)), (backend.reject_mission, ())):
         with pytest.raises(backend.AuthorizationError):
-            decide(lead.token, mission.id)
+            decide(lead.token, mission.id, *args)
 
     persisted = backend.get_organization_mission(director, mission.id)
     assert (persisted.state, persisted.approval_step) == ("pending_approval", None)
@@ -443,11 +464,12 @@ def test_director_cannot_list_or_use_foreign_data_by_id(director, lead, create_f
     for operation in (
         backend.get_organization_mission,
         backend.list_organization_mission_assignments,
-        backend.approve_mission,
         backend.reject_mission,
     ):
         with pytest.raises(backend.NotFoundError):
             operation(director, foreign_mission.id)
+    with pytest.raises(backend.NotFoundError):
+        backend.approve_mission(director, foreign_mission.id, 0)
 
     persisted = backend.get_organization_mission(foreign_director, foreign_mission.id)
     assignments = backend.list_organization_mission_assignments(
@@ -676,7 +698,7 @@ def test_write_operations_reject_other_account_roles(
         "director": (
             (backend.create_mission_lead, ("unauthorized-lead", "test password")),
             (backend.create_crew_member, ("unauthorized-crew", "test password")),
-            (backend.approve_mission, (reviewing.id,)),
+            (backend.approve_mission, (reviewing.id, 0)),
             (backend.reject_mission, (reviewing.id,)),
         ),
         "mission_lead": (

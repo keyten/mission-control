@@ -46,10 +46,10 @@ def _label(value: str) -> str:
     return value.replace("_", " ").capitalize()
 
 
-def _approval_step(mission: Mission) -> str:
-    if mission.approval_step is not None:
-        return mission.approval_step
-    return "Initial approval" if mission.state == "pending_approval" else "-"
+def _mission_status(mission: Mission) -> str:
+    if mission.state == "pending_approval":
+        return mission.approval_step or "Initial approval"
+    return _label(mission.state)
 
 
 def _skill_summary(skills: tuple[CrewSkill, ...]) -> str:
@@ -270,19 +270,19 @@ class Terminal:
         self._browse(
             "Organization missions" if director else "My missions",
             fetch=lambda state: self.session.call(list_missions, state=state),
-            filters={state: _label(state) for state in _MISSION_STATES},
+            filters={
+                state: "In review" if state == "pending_approval" else _label(state)
+                for state in _MISSION_STATES
+            },
             filter_label="status",
-            headers=("Mission ID", "Status", "Approval step"),
-            row=lambda mission: (mission.id, _label(mission.state), _approval_step(mission)),
+            headers=("Mission ID", "Status"),
+            row=lambda mission: (mission.id, _mission_status(mission)),
             detail=lambda mission: self._mission_detail(mission.id, director=director),
         )
 
     def _show_mission(self, mission: Mission) -> None:
         self.console.print(Text(f"Mission {mission.id}", style="bold"))
-        status = _label(mission.state)
-        if mission.state == "pending_approval":
-            status += f" ({_approval_step(mission)})"
-        self.console.print(f"Status  {status}", markup=False)
+        self.console.print(f"Status  {_mission_status(mission)}", markup=False)
         positions = Table(
             "#", Column("Position ID", overflow="fold"), "Role",
             Column("Minimum skills", overflow="fold"), title="Positions",
@@ -311,8 +311,8 @@ class Terminal:
             actions: list[tuple[str, Callable[[], None]]] = []
             if director and mission.state == "pending_approval":
                 actions = [
-                    ("Approve current step", partial(self._review_mission, mission.id, approve=True)),
-                    ("Reject mission", partial(self._review_mission, mission.id, approve=False)),
+                    ("Approve current step", partial(self._review_mission, mission, approve=True)),
+                    ("Reject mission", partial(self._review_mission, mission, approve=False)),
                 ]
             elif not director and mission.state in _STAFFING_STATES:
                 actions = [
@@ -342,20 +342,22 @@ class Terminal:
             )
         self.console.print(table)
 
-    def _review_mission(self, mission_id: MissionId, *, approve: bool) -> None:
+    def _review_mission(self, mission: Mission, *, approve: bool) -> None:
         if approve:
             if not typer.confirm("Approve the current step?"):
                 return
-            mission = self.session.call(backend.approve_mission, mission_id)
+            settings = self.session.call(backend.get_organization).settings
+            target_index = mission.next_approval_index(settings)
+            mission = self.session.call(backend.approve_mission, mission.id, target_index)
             message = (
                 "Mission approved."
                 if mission.state == "approved"
-                else f"Approval recorded. Next step is {_approval_step(mission)}."
+                else f"Approval recorded. Next step is {_mission_status(mission)}."
             )
         else:
             if not typer.confirm("Reject this mission and cancel its assignments?"):
                 return
-            self.session.call(backend.reject_mission, mission_id)
+            self.session.call(backend.reject_mission, mission.id)
             message = "Mission rejected and assignments cancelled."
         self.console.print(message, markup=False)
 

@@ -437,18 +437,26 @@ class _DirectorFeatures:
             return db.list_assignments(tx, organization_id, mission_id=mission.id)
 
     @staticmethod
-    def approve_mission(token: AccessToken, mission_id: MissionId) -> Mission:
+    def approve_mission(token: AccessToken, mission_id: MissionId, target_index: int) -> Mission:
+        """Advance to a zero-based configured step or len(steps) for final approval."""
         organization_id = _current_auth().organization_id
         with db.transaction(write=True) as tx:
             mission = _require_mission(tx, organization_id, mission_id)
+            settings = _require_organization(tx, organization_id).settings
+            steps = settings.approval_steps
+            if type(target_index) is not int or not 0 <= target_index <= len(steps):
+                raise ValidationError("Invalid approval step index")
+            if mission.state == "approved" and target_index == len(steps):
+                return mission
             _require_pending_approval(mission)
-            steps = _require_organization(tx, organization_id).settings.approval_steps
-            next_index = (
-                0 if mission.approval_step is None else steps.index(mission.approval_step) + 1
-            )
-            if next_index < len(steps):
+            next_index = mission.next_approval_index(settings)
+            if target_index == next_index - 1:
+                return mission
+            if target_index != next_index:
+                raise ConflictError("Only the next approval step can be requested")
+            if target_index < len(steps):
                 return db.update_mission_status(
-                    tx, organization_id, mission.id, "pending_approval", steps[next_index]
+                    tx, organization_id, mission.id, "pending_approval", steps[target_index]
                 )
             return db.update_mission_status(tx, organization_id, mission.id, "approved", None)
 

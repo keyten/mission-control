@@ -86,6 +86,12 @@ class Mission:
     approval_step: ApprovalStep | None
     positions: tuple[MissionPosition, ...]
 
+    def next_approval_index(self, settings: OrganizationSettings) -> int:
+        """For a mission under review, len(approval_steps) means final approval."""
+        if self.approval_step is None:
+            return 0
+        return settings.approval_steps.index(self.approval_step) + 1
+
 
 class Assignment:
     id: AssignmentId

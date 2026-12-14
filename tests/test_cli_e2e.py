@@ -346,10 +346,13 @@ def test_cli_accounts_cannot_use_known_ids_from_another_organization(create_staf
 
     for operation in (
         backend.get_organization_mission, backend.list_organization_mission_assignments,
-        backend.approve_mission, backend.reject_mission,
+        backend.reject_mission,
     ):
         with pytest.raises(backend.NotFoundError):
             operation(flight.director, foreign.mission.id)
+
+    with pytest.raises(backend.NotFoundError):
+        backend.approve_mission(flight.director, foreign.mission.id, 0)
 
     persisted = backend.get_organization_mission(foreign.director, foreign.mission.id)
     assert persisted.state == "pending_approval"
@@ -422,7 +425,11 @@ def test_cli_creates_and_staffs_mission_through_configured_approval_steps(cli_da
         "1", "y", "1", "y", "1", "y",   # Initial approval followed by review and safety.
         "0", "0", "0",
     )
-    assert "Pending approval (Initial approval)" in director
+    assert "Pending approval" not in director
+    assert "pending_approval" not in director
+    assert "Status  Initial approval" in director
+    assert "Status  review" in director
+    assert "Status  safety" in director
     assert "Approval recorded. Next step is review." in director
     assert "Approval recorded. Next step is safety." in director
     assert "Mission approved." in director
@@ -474,7 +481,7 @@ def test_cli_manual_staffing_decline_withdraw_and_reject_mission(cli_database):
     director = _run_cli(
         "1", "director", _PASSWORD, "5", "1", "1", "y", "2", "y", "0", "0", "6", "0"
     )
-    assert "Pending approval (review)" in director
+    assert "Status  review" in director
     assert "Mission rejected and assignments cancelled." in director
     (mission,) = backend.list_organization_missions(director_token, state="rejected")
     assignments = backend.list_organization_mission_assignments(director_token, mission.id)
