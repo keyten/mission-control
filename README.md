@@ -5,9 +5,11 @@
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run these commands from the project directory.
 
 ```sh
-uv sync --locked
-uv run --locked mission-control doctor
+uv run --locked python scripts/setup_local.py
+uv run --locked --env-file .env.mission-control mission-control doctor
 ```
+
+The setup command syncs the project environment, creates `db.sqlite3` in the project directory, and applies pending migrations. It writes the database path to `MISSION_CONTROL_DB_PATH` in `.env.mission-control`. Rerun setup to apply new migrations to the same database.
 
 uv uses the Python 3.12 version pin in `.python-version` and installs it if needed. SQLite is included with Python through `sqlite3` and requires no database server. The `doctor` command checks SQLite in memory and solves a small OR-Tools CP-SAT model.
 
@@ -18,5 +20,7 @@ The lockfile includes prebuilt OR-Tools wheels for Windows x86-64, macOS on Inte
 ```sh
 uv run --locked pytest
 ```
+
+Tests can point `MISSION_CONTROL_DB_PATH` at a temporary SQLite file, then call `db.initialize()` to migrate it. `db.initialize(path)` and `db.transaction(database_path=path)` also accept an explicit path that takes precedence over the environment.
 
 Use `uv add <package>` for application dependencies and `uv add --dev <package>` for development dependencies. Commit changes to `pyproject.toml` and `uv.lock` together.

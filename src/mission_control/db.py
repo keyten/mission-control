@@ -1,7 +1,13 @@
 """Persistence interfaces for the Mission Control prototype."""
 
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from types import TracebackType
 from typing import NewType
 
+from .migrations import migrate
 from .models import (
     ApprovalStep,
     Assignment,
@@ -24,6 +30,7 @@ from .models import (
     UserRole,
 )
 
+DATABASE_PATH_ENV = "MISSION_CONTROL_DB_PATH"
 PasswordHash = NewType("PasswordHash", str)
 
 
@@ -33,24 +40,58 @@ class StoredCredentials:
 
 
 class Transaction:
+    def __init__(self, database_path: Path, *, write: bool) -> None:
+        self._database_path = database_path
+        self._write = write
+
     def __enter__(self) -> "Transaction":
-        ...
+        mode = "rw" if self._write else "ro"
+        connection = sqlite3.connect(f"{self._database_path.as_uri()}?mode={mode}", uri=True)
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("BEGIN IMMEDIATE" if self._write else "BEGIN")
+        except BaseException:
+            connection.close()
+            raise
+        self.connection = connection
+        return self
 
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
         exc_value: BaseException | None,
-        traceback: object | None,
+        traceback: TracebackType | None,
     ) -> None:
-        ...
+        with closing(self.connection):
+            if exc_type is None:
+                self.connection.commit()
+            else:
+                self.connection.rollback()
 
 
-def initialize(database_path: str) -> None:
-    ...
+def _resolve_path(database_path: str | Path | None) -> Path:
+    if database_path is None:
+        database_path = os.environ.get(DATABASE_PATH_ENV)
+    if not database_path:
+        raise RuntimeError(f"Set {DATABASE_PATH_ENV} or pass an explicit SQLite database path")
+    return Path(database_path).expanduser().resolve()
 
 
-def transaction(*, write: bool = False) -> Transaction:
-    ...
+def initialize(database_path: str | Path | None = None) -> None:
+    """Create the database file if needed and apply pending migrations."""
+    path = _resolve_path(database_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("BEGIN IMMEDIATE")
+        migrate(connection)
+
+
+def transaction(
+    *, write: bool = False, database_path: str | Path | None = None
+) -> Transaction:
+    """Open a transaction on the configured or explicitly selected database."""
+    return Transaction(_resolve_path(database_path), write=write)
 
 
 def create_organization(tx: Transaction, settings: OrganizationSettings) -> Organization:
