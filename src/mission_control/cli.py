@@ -15,7 +15,11 @@ def main(ctx: typer.Context) -> None:
     """Mission Control command-line interface."""
     if ctx.invoked_subcommand is None:
         try:
-            Terminal(Session(session_path())).run()
+            session = Session(session_path())
+            try:
+                Terminal(session).run()
+            finally:
+                session.close()
         except (OSError, RuntimeError, sqlite3.Error) as error:
             Console(stderr=True).print(str(error), style="red", markup=False)
             raise typer.Exit(1) from error

@@ -6,7 +6,7 @@ from threading import Barrier
 
 import pytest
 
-from mission_control import backend
+from mission_control import backend, db
 from mission_control.models import CrewSkill, MinimumSkill, PositionRequirements
 
 
@@ -90,7 +90,7 @@ def test_signin_and_refresh_use_accounts_in_the_database(create_organization, cr
     with pytest.raises(backend.AuthenticationError):
         backend.get_current_user(signin.refresh_token)
 
-    token = backend.refresh_access_token(signin.refresh_token)
+    token = backend.refresh_access_token(signin.refresh_token).access_token
     director = backend.get_current_user(token)
     lead = create_account(token, "training-lead", "mission_lead")
     crew = create_account(signup.access_token, "training-crew", "crew_member")
@@ -103,6 +103,59 @@ def test_signin_and_refresh_use_accounts_in_the_database(create_organization, cr
         assert (current.id, current.username, current.role, current.organization_id) == (
             account.user.id, account.user.username, account.user.role, director.organization_id
         )
+
+
+def test_replay_revokes_the_rotated_session_without_affecting_a_separate_login(create_organization):
+    original = create_organization("session-director")
+    separate = backend.signin("session-director", "director integration password")
+    rotated = backend.refresh_access_token(original.refresh_token)
+    assert backend.get_current_user(rotated.access_token).username == "session-director"
+    with pytest.raises(backend.AuthenticationError, match="already used"):
+        backend.refresh_access_token(original.refresh_token)
+    for tokens in (original, rotated):
+        with pytest.raises(backend.AuthenticationError):
+            backend.get_current_user(tokens.access_token)
+        with pytest.raises(backend.AuthenticationError):
+            backend.refresh_access_token(tokens.refresh_token)
+    backend.get_current_user(separate.access_token)
+
+
+def test_revoking_with_previous_refresh_token_also_ends_the_current_session(create_organization):
+    original = create_organization("session-director")
+    rotated = backend.refresh_access_token(original.refresh_token)
+
+    backend.revoke_session(original.refresh_token)
+    backend.revoke_session(rotated.refresh_token)
+
+    for tokens in (original, rotated):
+        with pytest.raises(backend.AuthenticationError):
+            backend.get_current_user(tokens.access_token)
+        with pytest.raises(backend.AuthenticationError):
+            backend.refresh_access_token(tokens.refresh_token)
+
+
+def test_disabling_an_account_invalidates_all_its_sessions(director, create_account, create_organization):
+    lead = create_account(director, "disabled-lead", "mission_lead")
+    second = backend.signin("disabled-lead", "provisioned integration password")
+    foreign = create_organization("other-director")
+    with pytest.raises(backend.NotFoundError):
+        backend.set_user_disabled(foreign.access_token, lead.user.id, disabled=True)
+    with pytest.raises(backend.AuthorizationError):
+        backend.set_user_disabled(lead.token, lead.user.id, disabled=True)
+
+    assert backend.set_user_disabled(director, lead.user.id, disabled=True).disabled
+    for token in (lead.token, second.access_token):
+        with pytest.raises(backend.AuthenticationError):
+            backend.get_current_user(token)
+    with pytest.raises(backend.AuthenticationError):
+        backend.refresh_access_token(second.refresh_token)
+    with pytest.raises(backend.AuthenticationError):
+        backend.signin("disabled-lead", "provisioned integration password")
+
+    assert not backend.set_user_disabled(director, lead.user.id, disabled=False).disabled
+    with pytest.raises(backend.AuthenticationError):
+        backend.get_current_user(lead.token)
+    backend.signin("disabled-lead", "provisioned integration password")
 
 
 def test_director_lists_only_local_accounts_and_can_filter_by_role(
@@ -348,7 +401,14 @@ def test_director_can_reject_during_review_and_release_accepted_crew(staff_missi
     director, lead, pilot, mission, invite = staff_mission()
     assert backend.approve_mission(director, mission.id, 0).approval_step == "technical"
 
-    rejected = backend.reject_mission(director, mission.id)
+    with pytest.raises(backend.ConflictError, match="approval step has changed"):
+        backend.reject_mission(director, mission.id, 0)
+    assert backend.get_organization_mission(director, mission.id).approval_step == "technical"
+
+    rejected = backend.reject_mission(director, mission.id, 1)
+    assert backend.reject_mission(director, mission.id, 1).state == "rejected"
+    with pytest.raises(backend.ConflictError):
+        backend.reject_mission(director, mission.id, 0)
 
     assert (rejected.id, rejected.state, rejected.approval_step) == (mission.id, "rejected", None)
     persisted = backend.get_mission(lead.token, mission.id)
@@ -364,7 +424,7 @@ def test_director_can_reject_during_review_and_release_accepted_crew(staff_missi
 def test_mission_lead_cannot_approve_or_reject_their_own_staffed_mission(staff_mission):
     director, lead, _, mission, _ = staff_mission()
 
-    for decide, args in ((backend.approve_mission, (0,)), (backend.reject_mission, ())):
+    for decide, args in ((backend.approve_mission, (0,)), (backend.reject_mission, (0,))):
         with pytest.raises(backend.AuthorizationError):
             decide(lead.token, mission.id, *args)
 
@@ -452,6 +512,42 @@ def test_mission_lead_can_get_a_recommendation_from_the_real_matcher(
     assert backend.list_mission_assignments(lead.token, mission.id) == []
 
 
+@pytest.mark.parametrize("close_by", ["withdrawal", "expiry"])
+def test_closed_invitation_releases_capacity_and_can_be_replaced(
+    director, lead, register_crew, create_account, monkeypatch, close_by
+):
+    monkeypatch.setattr(backend, "_MAX_PENDING_INVITATIONS_PER_POSITION", 1)
+    crew, profile = register_crew(director, "crew-to-invite", "pilot", navigation=3)
+    _, other_profile = register_crew(director, "other-pilot", "pilot", navigation=4)
+    other_lead = create_account(director, "other-lead", "mission_lead")
+    mission = backend.create_mission(lead.token, _mission_positions())
+    seat = _seat(mission, "pilot")
+    first = backend.send_assignment(lead.token, mission.id, seat, profile.id)
+    with pytest.raises(backend.ConflictError, match="too many pending"):
+        backend.send_assignment(lead.token, mission.id, seat, other_profile.id)
+    with pytest.raises(backend.NotFoundError):
+        backend.withdraw_assignment(other_lead.token, mission.id, first.id)
+
+    if close_by == "withdrawal":
+        assert backend.withdraw_assignment(lead.token, mission.id, first.id).state == "cancelled"
+        assert backend.withdraw_assignment(lead.token, mission.id, first.id).state == "cancelled"
+    else:
+        with db.transaction(write=True) as tx:
+            tx.connection.execute("UPDATE assignments SET expires_at = 0 WHERE id = ?", (first.id,))
+
+    assert _statuses(backend.list_assignments(crew.token, state="cancelled")) == {first.id: "cancelled"}
+    assert profile.id in {
+        candidate.profile.id for candidate in backend.list_eligible_crew(lead.token, mission.id, seat)
+    }
+    replacement = backend.send_assignment(lead.token, mission.id, seat, profile.id)
+    assert replacement.id != first.id
+    with pytest.raises(backend.ConflictError):
+        backend.accept_assignment(crew.token, first.id)
+    assert backend.accept_assignment(crew.token, replacement.id).state == "accepted"
+    with pytest.raises(backend.ConflictError):
+        backend.withdraw_assignment(lead.token, mission.id, replacement.id)
+
+
 def test_director_cannot_list_or_use_foreign_data_by_id(director, lead, create_foreign_assignment):
     foreign_director, foreign_crew, foreign_mission, invitation = create_foreign_assignment()
     backend.accept_assignment(foreign_crew.token, invitation.id)
@@ -464,12 +560,13 @@ def test_director_cannot_list_or_use_foreign_data_by_id(director, lead, create_f
     for operation in (
         backend.get_organization_mission,
         backend.list_organization_mission_assignments,
-        backend.reject_mission,
     ):
         with pytest.raises(backend.NotFoundError):
             operation(director, foreign_mission.id)
     with pytest.raises(backend.NotFoundError):
         backend.approve_mission(director, foreign_mission.id, 0)
+    with pytest.raises(backend.NotFoundError):
+        backend.reject_mission(director, foreign_mission.id, 0)
 
     persisted = backend.get_organization_mission(foreign_director, foreign_mission.id)
     assignments = backend.list_organization_mission_assignments(
@@ -699,7 +796,7 @@ def test_write_operations_reject_other_account_roles(
             (backend.create_mission_lead, ("unauthorized-lead", "test password")),
             (backend.create_crew_member, ("unauthorized-crew", "test password")),
             (backend.approve_mission, (reviewing.id, 0)),
-            (backend.reject_mission, (reviewing.id,)),
+            (backend.reject_mission, (reviewing.id, 0)),
         ),
         "mission_lead": (
             (backend.create_mission, (positions,)),

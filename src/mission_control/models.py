@@ -44,6 +44,7 @@ class User:
     organization_id: OrganizationId
     role: UserRole
     username: str
+    disabled: bool = False
 
 
 class CrewSkill:
@@ -85,6 +86,7 @@ class Mission:
     state: MissionState
     approval_step: ApprovalStep | None
     positions: tuple[MissionPosition, ...]
+    rejected_at_index: int | None = None
 
     def next_approval_index(self, settings: OrganizationSettings) -> int:
         """For a mission under review, len(approval_steps) means final approval."""

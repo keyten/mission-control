@@ -1,10 +1,9 @@
 """Run the installed CLI with a real backend and isolated SQLite files."""
 
+import json
 import os
-import sqlite3
 import subprocess
 import sysconfig
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +31,30 @@ def cli_database(tmp_path, monkeypatch):
     monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
     monkeypatch.setenv("COLUMNS", "120")
     monkeypatch.setenv("NO_COLOR", "1")
+    imports = tmp_path / "test-imports"
+    imports.mkdir()
+    (imports / "sitecustomize.py").write_text("""
+import os
+from pathlib import Path
+from mission_control import cli_session
+
+class TestVault:
+    def get_password(self, service, name):
+        path = self.path()
+        return path.read_text(encoding="utf-8") if path.exists() else None
+
+    def set_password(self, service, name, value):
+        self.path().write_text(value, encoding="utf-8")
+
+    def delete_password(self, service, name):
+        self.path().unlink()
+
+    def path(self):
+        return Path(os.environ[cli_session.SESSION_PATH_ENV]).with_suffix(".test-vault.json")
+
+cli_session._system_keyring = TestVault
+""", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(imports), prepend=os.pathsep)
     db.initialize()
     return session
 
@@ -60,24 +83,21 @@ def _signup(
 
 
 def _saved_tokens(session: Path) -> tuple[str, str] | None:
-    with closing(sqlite3.connect(session)) as connection:
-        return connection.execute(
-            "SELECT access_token, refresh_token FROM session WHERE id = 1"
-        ).fetchone()
+    path = session.with_suffix(".test-vault.json")
+    if path.exists():
+        access, refresh, _ = json.loads(path.read_text(encoding="utf-8"))
+        return access, refresh
+    return None
 
 
 def _expire_saved_token(session: Path, which: str) -> None:
-    with closing(sqlite3.connect(session)) as connection, connection:
-        access, refresh = _saved_tokens(session)
-        expired = jwt.decode(
-            access if which == "access" else refresh, _SIGNING_KEY, algorithms=["HS256"]
-        )
-        expired["exp"] = 0
-        token = jwt.encode(expired, _SIGNING_KEY, algorithm="HS256")
-        if which == "access":
-            connection.execute("UPDATE session SET access_token = ?", (token,))
-        else:
-            connection.execute("UPDATE session SET refresh_token = ?", (token,))
+    path = session.with_suffix(".test-vault.json")
+    tokens = json.loads(path.read_text(encoding="utf-8"))
+    slot = 0 if which == "access" else 1
+    expired = jwt.decode(tokens[slot], _SIGNING_KEY, algorithms=["HS256"])
+    expired["exp"] = 0
+    tokens[slot] = jwt.encode(expired, _SIGNING_KEY, algorithm="HS256")
+    path.write_text(json.dumps(tokens), encoding="utf-8")
 
 
 def test_signup_signin_and_signout_across_processes(cli_database):
@@ -97,6 +117,12 @@ def test_signup_signin_and_signout_across_processes(cli_database):
     assert "flight-director  |  Director" in restored
     assert "Signed out." in restored
     assert _saved_tokens(session) is None
+    assert access.encode() not in session.read_bytes()
+    assert refresh.encode() not in session.read_bytes()
+    with pytest.raises(backend.AuthenticationError):
+        backend.get_current_user(backend.AccessToken(access))
+    with pytest.raises(backend.AuthenticationError):
+        backend.refresh_access_token(backend.RefreshToken(refresh))
 
     denied = _run_cli("1", "flight-director", "wrong password", "0")
     assert "Invalid username or password" in denied
@@ -118,7 +144,7 @@ def test_cli_refreshes_saved_access_and_recovers_from_expired_refresh(cli_databa
     assert "flight-director  |  Director" in output
     assert "navigation (0 to 5)" in output
     renewed, saved_refresh = _saved_tokens(session)
-    assert saved_refresh == refresh
+    assert saved_refresh != refresh
     assert renewed != expired_access
     assert backend.get_current_user(backend.AccessToken(renewed)).username == "flight-director"
 
@@ -137,7 +163,8 @@ def _add_mission_and_assignment(tx, lead: str, crew: str, identifier: str) -> No
     position = f"{identifier}-position"
     profile = f"{identifier}-profile"
     tx.connection.execute(
-        "INSERT INTO missions VALUES (?, ?, ?, 'pending_assignments', NULL, json_array("
+        "INSERT INTO missions (id, organization_id, mission_lead_id, state, approval_step, positions) "
+        "VALUES (?, ?, ?, 'pending_assignments', NULL, json_array("
         "json_object('id', ?, 'role', 'pilot', 'min_skills', json_array())))",
         (mission, lead_user.organization_id, lead_user.id, position),
     )
@@ -146,7 +173,8 @@ def _add_mission_and_assignment(tx, lead: str, crew: str, identifier: str) -> No
         (profile, crew_user.id),
     )
     tx.connection.execute(
-        "INSERT INTO assignments VALUES (?, ?, ?, ?, 'created')",
+        """INSERT INTO assignments (id, mission_id, position_id, crew_member_profile_id, state)
+           VALUES (?, ?, ?, ?, 'created')""",
         (f"{identifier}-assignment", mission, position, profile),
     )
 
@@ -193,8 +221,7 @@ def test_role_menus_and_data_are_scoped_to_the_signed_in_account(cli_database):
     assert "Create crew member" not in lead
     assert "Approve current step" not in lead
     assert "flight-assignment" in lead
-    _, lead_refresh = _saved_tokens(cli_database)
-    access = backend.refresh_access_token(backend.RefreshToken(lead_refresh))
+    access, _ = _saved_tokens(cli_database)
     with pytest.raises(backend.AuthorizationError):
         backend.create_crew_member(access, "invalid-created-account", _PASSWORD)
     _run_cli("4", "0")
@@ -346,13 +373,14 @@ def test_cli_accounts_cannot_use_known_ids_from_another_organization(create_staf
 
     for operation in (
         backend.get_organization_mission, backend.list_organization_mission_assignments,
-        backend.reject_mission,
     ):
         with pytest.raises(backend.NotFoundError):
             operation(flight.director, foreign.mission.id)
 
     with pytest.raises(backend.NotFoundError):
         backend.approve_mission(flight.director, foreign.mission.id, 0)
+    with pytest.raises(backend.NotFoundError):
+        backend.reject_mission(flight.director, foreign.mission.id, 0)
 
     persisted = backend.get_organization_mission(foreign.director, foreign.mission.id)
     assert persisted.state == "pending_approval"
@@ -365,10 +393,9 @@ def test_cli_rejects_saved_tokens_in_the_wrong_slots(cli_database):
     output = _signup("flight-director")
     assert "flight-director  |  Director" in output
 
-    with closing(sqlite3.connect(session)) as connection, connection:
-        connection.execute(
-            "UPDATE session SET access_token = refresh_token, refresh_token = access_token"
-        )
+    path = session.with_suffix(".test-vault.json")
+    access, refresh, session_id = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps((refresh, access, session_id)), encoding="utf-8")
 
     restored = _run_cli("0")
     assert "Your saved session expired or is no longer valid." in restored

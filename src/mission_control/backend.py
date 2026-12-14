@@ -48,6 +48,7 @@ JWT_SECRET_ENV = "MISSION_CONTROL_JWT_SECRET"
 _JWT_ALGORITHM = "HS256"
 _ACCESS_TOKEN_LIFETIME = timedelta(minutes=15)
 _REFRESH_TOKEN_LIFETIME = timedelta(days=7)
+_MAX_PENDING_INVITATIONS_PER_POSITION = 10
 _USER_ROLES = ("director", "mission_lead", "crew_member")
 _STAFFING_STATES: tuple[MissionState, ...] = ("created", "pending_assignments")
 _PASSWORD_ITERATIONS = 600_000
@@ -96,6 +97,7 @@ class AuthContext:
 class TokenPair:
     access_token: AccessToken
     refresh_token: RefreshToken
+    session_id: str
 
 
 _AUTH_CONTEXT: ContextVar[AuthContext | None] = ContextVar("auth_context", default=None)
@@ -151,13 +153,13 @@ def signup_director(
 ) -> TokenPair:
     _validate_credentials(username, password)
     _validate_organization_settings(settings)
-    _jwt_signing_key()  # Check configuration before committing the new account.
+    _jwt_signing_key()
     password_hash = _hash_password(password)
     with db.transaction(write=True) as tx:
         _require_available_username(tx, username)
         organization = db.create_organization(tx, settings)
         user = db.create_user(tx, organization.id, "director", username, password_hash)
-    return _issue_token_pair(user)
+        return _start_session(tx, user)
 
 
 def signin(username: str, password: str) -> TokenPair:
@@ -167,14 +169,34 @@ def signin(username: str, password: str) -> TokenPair:
         credentials = db.get_credentials(tx, username)
     # Keep the password verification workload even when the account is absent.
     password_hash = credentials.password_hash if credentials else _DUMMY_PASSWORD_HASH
-    if not _verify_password(password, password_hash) or credentials is None:
+    if not _verify_password(password, password_hash) or credentials is None or credentials.user.disabled:
         raise AuthenticationError("Invalid username or password")
-    return _issue_token_pair(credentials.user)
+    with db.transaction(write=True) as tx:
+        user = db.get_user(tx, credentials.user.organization_id, credentials.user.id)
+        if user is None or user.disabled:
+            raise AuthenticationError("Invalid username or password")
+        return _start_session(tx, user)
 
 
-def refresh_access_token(refresh_token: RefreshToken) -> AccessToken:
-    """Issue fresh access for the current account represented by a valid refresh token."""
-    return _issue_token(_verify_token_account(refresh_token, "refresh"))
+def refresh_access_token(refresh_token: RefreshToken) -> TokenPair:
+    """Consume a refresh token and issue its replacement with fresh access."""
+    claims = _decode_token(refresh_token, "refresh")
+    with db.transaction(write=True) as tx:
+        user, (refresh_id, expires_at) = _require_token_session(tx, claims)
+        if claims["jti"] == refresh_id:
+            next_refresh_id = str(uuid4())
+            tokens = _issue_token_pair(user, claims["sid"], next_refresh_id, expires_at)
+            db.rotate_auth_session(tx, claims["sid"], user.id, next_refresh_id)
+            return tokens
+        db.revoke_auth_session(tx, claims["sid"], user.id)
+    raise AuthenticationError("Refresh token was already used. Sign in again")
+
+
+def revoke_session(refresh_token: RefreshToken) -> None:
+    """End the session associated with a signed refresh token, even after rotation."""
+    claims = _decode_token(refresh_token, "refresh")
+    with db.transaction(write=True) as tx:
+        db.revoke_auth_session(tx, claims["sid"], UserId(claims["sub"]))
 
 
 def _password_digest(password: str, salt: bytes) -> bytes:
@@ -211,42 +233,54 @@ def _jwt_signing_key() -> bytes:
     return key
 
 
-def _encode_token(user: User, token_type: Literal["access", "refresh"], lifetime: timedelta) -> str:
-    now = datetime.now(UTC)
+def _encode_token(
+    user: User, token_type: Literal["access", "refresh"], session_id: str, token_id: str,
+    expires_at: int,
+) -> str:
     return jwt.encode(
         {
             "sub": user.id,
             "organization_id": user.organization_id,
             "role": user.role,
             "token_type": token_type,
-            "iat": now,
-            "exp": now + lifetime,
-            "jti": str(uuid4()),
+            "iat": datetime.now(UTC),
+            "exp": expires_at,
+            "sid": session_id,
+            "jti": token_id,
         },
         _jwt_signing_key(),
         algorithm=_JWT_ALGORITHM,
     )
 
 
-def _issue_token(user: User) -> AccessToken:
-    return AccessToken(_encode_token(user, "access", _ACCESS_TOKEN_LIFETIME))
+def _start_session(tx: Transaction, user: User) -> TokenPair:
+    session_id = str(uuid4())
+    refresh_id = str(uuid4())
+    expires_at = int((datetime.now(UTC) + _REFRESH_TOKEN_LIFETIME).timestamp())
+    tokens = _issue_token_pair(user, session_id, refresh_id, expires_at)
+    db.create_auth_session(tx, session_id, user.id, refresh_id, expires_at)
+    return tokens
 
 
-def _issue_token_pair(user: User) -> TokenPair:
+def _issue_token_pair(user: User, session_id: str, refresh_id: str, expires_at: int) -> TokenPair:
+    access_expiry = min(expires_at, int((datetime.now(UTC) + _ACCESS_TOKEN_LIFETIME).timestamp()))
     return TokenPair(
-        _issue_token(user),
-        RefreshToken(_encode_token(user, "refresh", _REFRESH_TOKEN_LIFETIME)),
+        AccessToken(_encode_token(user, "access", session_id, str(uuid4()), access_expiry)),
+        RefreshToken(_encode_token(user, "refresh", session_id, refresh_id, expires_at)),
+        session_id,
     )
 
 
-def _verify_token_account(token: str, token_type: Literal["access", "refresh"]) -> User:
+def _decode_token(token: str, token_type: Literal["access", "refresh"]) -> dict:
     key = _jwt_signing_key()
     try:
         claims = jwt.decode(
             token,
             key,
             algorithms=[_JWT_ALGORITHM],
-            options={"require": ["sub", "organization_id", "role", "token_type", "exp"]},
+            options={
+                "require": ["sub", "organization_id", "role", "token_type", "exp", "sid", "jti"]
+            },
         )
     except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError) as error:
         raise AuthenticationError("Invalid or expired token") from error
@@ -260,19 +294,36 @@ def _verify_token_account(token: str, token_type: Literal["access", "refresh"]) 
         or not _is_text(user_id)
         or not _is_text(organization_id)
         or role not in _USER_ROLES
+        or not _is_text(claims["sid"])
+        or not _is_text(claims["jti"])
     ):
         raise AuthenticationError("Invalid token claims")
 
-    with db.transaction() as tx:
-        user = db.get_user(tx, OrganizationId(organization_id), UserId(user_id))
-    if user is None or (user.id, user.organization_id, user.role) != (user_id, organization_id, role):
+    return claims
+
+
+def _require_token_session(tx: Transaction, claims: dict) -> tuple[User, tuple[str, int]]:
+    user_id = UserId(claims["sub"])
+    organization_id = OrganizationId(claims["organization_id"])
+    user = db.get_user(tx, organization_id, user_id)
+    if (
+        user is None
+        or user.disabled
+        or (user.id, user.organization_id, user.role) != (user_id, organization_id, claims["role"])
+    ):
         raise AuthenticationError("Token does not match the current account")
-    return user
+    session = db.get_auth_session(tx, claims["sid"], user_id)
+    if session is None:
+        raise AuthenticationError("Session has expired or been revoked")
+    return user, session
 
 
 def get_current_user(token: AccessToken) -> User:
     """Return the account represented by a verified access token."""
-    return _verify_token_account(token, "access")
+    claims = _decode_token(token, "access")
+    with db.transaction() as tx:
+        user, _ = _require_token_session(tx, claims)
+        return user
 
 
 def _authenticate(token: AccessToken) -> AuthContext:
@@ -414,6 +465,19 @@ class _DirectorFeatures:
             return db.list_users(tx, _current_auth().organization_id, role=role)
 
     @staticmethod
+    def set_user_disabled(token: AccessToken, user_id: UserId, *, disabled: bool) -> User:
+        organization_id = _current_auth().organization_id
+        if type(disabled) is not bool:
+            raise ValidationError("Disabled must be a boolean")
+        with db.transaction(write=True) as tx:
+            user = db.get_user(tx, organization_id, user_id)
+            if user is None:
+                raise NotFoundError("Account not found")
+            if user.role == "director":
+                raise ConflictError("The organization director cannot be disabled")
+            return db.set_user_disabled(tx, user, disabled)
+
+    @staticmethod
     def list_organization_missions(
         token: AccessToken, *, state: MissionState | None = None
     ) -> list[Mission]:
@@ -461,12 +525,21 @@ class _DirectorFeatures:
             return db.update_mission_status(tx, organization_id, mission.id, "approved", None)
 
     @staticmethod
-    def reject_mission(token: AccessToken, mission_id: MissionId) -> Mission:
+    def reject_mission(token: AccessToken, mission_id: MissionId, expected_index: int) -> Mission:
         organization_id = _current_auth().organization_id
         with db.transaction(write=True) as tx:
             mission = _require_mission(tx, organization_id, mission_id)
+            settings = _require_organization(tx, organization_id).settings
+            if type(expected_index) is not int or not 0 <= expected_index <= len(settings.approval_steps):
+                raise ValidationError("Invalid approval step index")
+            if mission.state == "rejected" and mission.rejected_at_index == expected_index:
+                return mission
             _require_pending_approval(mission)
-            rejected = db.update_mission_status(tx, organization_id, mission.id, "rejected", None)
+            if expected_index != mission.next_approval_index(settings):
+                raise ConflictError("The approval step has changed. Review the mission again")
+            rejected = db.update_mission_status(
+                tx, organization_id, mission.id, "rejected", None, rejected_at_index=expected_index
+            )
             db.cancel_mission_assignments(tx, organization_id, mission.id)
             return rejected
 
@@ -610,7 +683,10 @@ class _MissionLeadFeatures:
             _require_staffing(mission)
             assignments = db.list_assignments(tx, organization_id, mission_id=mission.id)
             position = _require_open_position(mission, position_id, assignments)
-            unavailable = {assignment.crew_member_profile_id for assignment in assignments}
+            unavailable = {
+                assignment.crew_member_profile_id
+                for assignment in assignments if assignment.state != "cancelled"
+            }
             unavailable.update(
                 assignment.crew_member_profile_id
                 for assignment in db.list_assignments(tx, organization_id, states=("accepted",))
@@ -627,7 +703,7 @@ class _MissionLeadFeatures:
         }
         candidates = []
         for user in users:
-            if user.id in eligible:
+            if not user.disabled and user.id in eligible:
                 candidate = CrewCandidate()
                 candidate.profile = eligible[user.id]
                 candidate.username = user.username
@@ -671,12 +747,24 @@ class _MissionLeadFeatures:
             profile = db.get_crew_profile(tx, organization_id, crew_member_profile_id)
             if profile is None:
                 raise NotFoundError("Crew profile not found")
-            if any(assignment.crew_member_profile_id == profile.id for assignment in assignments):
+            if any(
+                assignment.crew_member_profile_id == profile.id and assignment.state != "cancelled"
+                for assignment in assignments
+            ):
                 raise ConflictError("Crew member already received an assignment for this mission")
-            if not profile.available or _has_accepted_assignment(tx, organization_id, profile.id):
+            user = db.get_user(tx, organization_id, profile.user_id)
+            if user is None or user.disabled or not profile.available or _has_accepted_assignment(
+                tx, organization_id, profile.id
+            ):
                 raise ConflictError("Crew member is unavailable for a new assignment")
             if not _meets_position_requirements(profile, position):
                 raise ValidationError("Crew member does not meet the position requirements")
+            pending_count = sum(
+                assignment.position_id == position.id and assignment.state == "created"
+                for assignment in assignments
+            )
+            if pending_count >= _MAX_PENDING_INVITATIONS_PER_POSITION:
+                raise ConflictError("This position has too many pending invitations")
 
             invitation = db.create_assignment(
                 tx, organization_id, mission.id, position.id, profile.id
@@ -689,6 +777,23 @@ class _MissionLeadFeatures:
                         tx, organization_id, mission.id, "pending_assignments", None
                     )
             return invitation
+
+    @staticmethod
+    def withdraw_assignment(
+        token: AccessToken, mission_id: MissionId, assignment_id: AssignmentId
+    ) -> Assignment:
+        auth = _current_auth()
+        with db.transaction(write=True) as tx:
+            mission = _get_owned_mission(tx, auth, mission_id)
+            assignment = db.get_assignment(tx, auth.organization_id, assignment_id)
+            if assignment is None or assignment.mission_id != mission.id:
+                raise NotFoundError("Assignment not found")
+            if assignment.state == "cancelled":
+                return assignment
+            _require_staffing(mission)
+            if assignment.state != "created":
+                raise ConflictError("Only pending invitations can be withdrawn")
+            return _update_assignment(tx, auth.organization_id, assignment.id, "cancelled")
 
 
 def _get_own_assignment(
@@ -706,6 +811,16 @@ def _require_own_profile(tx: Transaction, auth: AuthContext) -> CrewMemberProfil
     if profile is None:
         raise NotFoundError("Crew profile not found")
     return profile
+
+
+def _update_assignment(
+    tx: Transaction, organization_id: OrganizationId, assignment_id: AssignmentId,
+    state: AssignmentState,
+) -> Assignment:
+    assignment = db.update_assignment_state(tx, organization_id, assignment_id, state)
+    if assignment is None:
+        raise ConflictError("Assignment is no longer open")
+    return assignment
 
 
 @_RequireRole("crew_member")
@@ -780,7 +895,7 @@ class _CrewMemberFeatures:
                 tx, organization_id, mission_id=mission.id, states=("accepted",)
             )
             _require_open_position(mission, assignment.position_id, staffed)
-            accepted = db.update_assignment_state(tx, organization_id, assignment.id, "accepted")
+            accepted = _update_assignment(tx, organization_id, assignment.id, "accepted")
             if len(staffed) + 1 == len(mission.positions):
                 db.update_mission_status(tx, organization_id, mission.id, "pending_approval", None)
                 db.cancel_mission_assignments(tx, organization_id, mission.id, states=("created",))
@@ -797,7 +912,7 @@ class _CrewMemberFeatures:
             can_rescind = assignment.state == "accepted" and mission.state == "pending_assignments"
             if assignment.state != "created" and not can_rescind:
                 raise ConflictError("Assignment cannot be declined in its current state")
-            return db.update_assignment_state(tx, organization_id, assignment.id, "rejected")
+            return _update_assignment(tx, organization_id, assignment.id, "rejected")
 
 
 # Export protected functions through their decorated groups to keep a flat module API.
@@ -806,6 +921,7 @@ get_organization = _OrganizationFeatures.get_organization
 create_mission_lead = _DirectorFeatures.create_mission_lead
 create_crew_member = _DirectorFeatures.create_crew_member
 list_users = _DirectorFeatures.list_users
+set_user_disabled = _DirectorFeatures.set_user_disabled
 list_organization_missions = _DirectorFeatures.list_organization_missions
 get_organization_mission = _DirectorFeatures.get_organization_mission
 list_organization_mission_assignments = _DirectorFeatures.list_organization_mission_assignments
@@ -819,6 +935,7 @@ list_mission_assignments = _MissionLeadFeatures.list_mission_assignments
 list_eligible_crew = _MissionLeadFeatures.list_eligible_crew
 recommend_crew = _MissionLeadFeatures.recommend_crew
 send_assignment = _MissionLeadFeatures.send_assignment
+withdraw_assignment = _MissionLeadFeatures.withdraw_assignment
 
 create_crew_profile = _CrewMemberFeatures.create_crew_profile
 get_crew_profile = _CrewMemberFeatures.get_crew_profile

@@ -305,6 +305,10 @@ def _prototype_schema(connection: Connection) -> None:
             END
         """)
 
+    _assignment_reference_triggers(connection)
+
+
+def _assignment_reference_triggers(connection: Connection) -> None:
     for event, event_clause in (
         ("insert", "INSERT"),
         ("update", "UPDATE OF mission_id, position_id, crew_member_profile_id"),
@@ -331,7 +335,71 @@ def _prototype_schema(connection: Connection) -> None:
         """)
 
 
-_MIGRATIONS: tuple[Callable[[Connection], None], ...] = (_initial_schema, _prototype_schema)
+def _revocable_sessions(connection: Connection) -> None:
+    connection.execute(
+        "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))"
+    )
+    connection.execute("""
+        CREATE TABLE auth_sessions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            refresh_id TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+        ) STRICT
+    """)
+    connection.execute("CREATE INDEX auth_sessions_by_user ON auth_sessions (user_id)")
+    connection.execute("CREATE INDEX auth_sessions_by_expiry ON auth_sessions (expires_at)")
+
+
+def _expiring_invitations(connection: Connection) -> None:
+    connection.execute("ALTER TABLE assignments RENAME TO original_assignments")
+    connection.execute("""
+        CREATE TABLE assignments (
+            id TEXT PRIMARY KEY,
+            mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE RESTRICT,
+            position_id TEXT NOT NULL,
+            crew_member_profile_id TEXT NOT NULL
+                REFERENCES crew_member_profiles(id) ON DELETE RESTRICT,
+            state TEXT NOT NULL CHECK (state IN ('created', 'accepted', 'rejected', 'cancelled')),
+            expires_at INTEGER NOT NULL DEFAULT (unixepoch() + 7 * 24 * 60 * 60)
+        ) STRICT
+    """)
+    connection.execute("""
+        INSERT INTO assignments (id, mission_id, position_id, crew_member_profile_id, state)
+        SELECT id, mission_id, position_id, crew_member_profile_id, state FROM original_assignments
+    """)
+    connection.execute("DROP TABLE original_assignments")
+    for statement in (
+        "CREATE INDEX assignments_by_mission ON assignments (mission_id)",
+        """CREATE UNIQUE INDEX assignments_one_per_crew_member_per_mission
+           ON assignments (crew_member_profile_id, mission_id) WHERE state <> 'cancelled'""",
+        """CREATE UNIQUE INDEX assignments_one_accepted_per_crew_member
+           ON assignments (crew_member_profile_id) WHERE state = 'accepted'""",
+        """CREATE UNIQUE INDEX assignments_one_accepted_per_position
+           ON assignments (position_id) WHERE state = 'accepted'""",
+    ):
+        connection.execute(statement)
+    _assignment_reference_triggers(connection)
+    connection.execute("""
+        CREATE VIEW assignment_status AS
+        SELECT id, mission_id, position_id, crew_member_profile_id,
+            CASE WHEN state = 'created' AND expires_at <= unixepoch() THEN 'cancelled'
+                 ELSE state END AS state
+        FROM assignments
+    """)
+
+
+def _record_rejection_step(connection: Connection) -> None:
+    connection.execute("""
+        ALTER TABLE missions ADD COLUMN rejected_at_index INTEGER
+            CHECK (rejected_at_index IS NULL OR (state = 'rejected' AND rejected_at_index >= 0))
+    """)
+
+
+_MIGRATIONS: tuple[Callable[[Connection], None], ...] = (
+    _initial_schema, _prototype_schema, _revocable_sessions, _expiring_invitations,
+    _record_rejection_step,
+)
 
 
 def migrate(connection: Connection) -> None:

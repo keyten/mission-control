@@ -97,6 +97,8 @@ class Terminal:
         self.console = Console()
 
     def run(self) -> None:
+        if not self.session.persistent:
+            self.console.print("System credential store unavailable. Sign-in lasts for this terminal.")
         while True:
             try:
                 user = self.session.call(backend.get_current_user) if self.session.tokens else None
@@ -261,9 +263,18 @@ class Terminal:
             fetch=lambda role: self.session.call(backend.list_users, role=role),
             filters=_ROLE_NAMES,
             filter_label="role",
-            headers=("Username", "Role"),
-            row=lambda user: (user.username, _ROLE_NAMES[user.role]),
+            headers=("Username", "Role", "Status"),
+            row=lambda user: (user.username, _ROLE_NAMES[user.role], "Disabled" if user.disabled else "Active"),
+            detail=self._user_detail,
         )
+
+    def _user_detail(self, user: User) -> None:
+        if user.role == "director":
+            return
+        action = "Restore" if user.disabled else "Disable"
+        if typer.confirm(f"{action} this account?"):
+            self.session.call(backend.set_user_disabled, user.id, disabled=not user.disabled)
+            self.console.print("Account restored." if user.disabled else "Account disabled.")
 
     def _list_missions(self, *, director: bool = False) -> None:
         list_missions = backend.list_organization_missions if director else backend.list_missions
@@ -319,6 +330,11 @@ class Terminal:
                     ("Invite crew manually", partial(self._manual_assignment, mission, assignments)),
                     ("Run Auto Matcher", partial(self._recommend_crew, mission, assignments)),
                 ]
+                pending = [assignment for assignment in assignments if assignment.state == "created"]
+                if pending:
+                    actions.append(
+                        ("Withdraw an invitation", partial(self._withdraw_assignment, mission, pending))
+                    )
             choice = self._menu([label for label, _ in actions])
             if choice == 0:
                 return
@@ -343,11 +359,11 @@ class Terminal:
         self.console.print(table)
 
     def _review_mission(self, mission: Mission, *, approve: bool) -> None:
+        settings = self.session.call(backend.get_organization).settings
+        target_index = mission.next_approval_index(settings)
         if approve:
             if not typer.confirm("Approve the current step?"):
                 return
-            settings = self.session.call(backend.get_organization).settings
-            target_index = mission.next_approval_index(settings)
             mission = self.session.call(backend.approve_mission, mission.id, target_index)
             message = (
                 "Mission approved."
@@ -357,9 +373,19 @@ class Terminal:
         else:
             if not typer.confirm("Reject this mission and cancel its assignments?"):
                 return
-            self.session.call(backend.reject_mission, mission.id)
+            self.session.call(backend.reject_mission, mission.id, target_index)
             message = "Mission rejected and assignments cancelled."
         self.console.print(message, markup=False)
+
+    def _withdraw_assignment(self, mission: Mission, pending: list[Assignment]) -> None:
+        positions = {position.id: number for number, position in enumerate(mission.positions, 1)}
+        choice = self._menu([
+            f"Position {positions[item.position_id]}  |  Crew profile {item.crew_member_profile_id}"
+            for item in pending
+        ], prompt="Select an invitation to withdraw")
+        if choice and typer.confirm("Withdraw this invitation?"):
+            self.session.call(backend.withdraw_assignment, mission.id, pending[choice - 1].id)
+            self.console.print("Invitation withdrawn.")
 
     def _choose_role(self, settings: OrganizationSettings, prompt: str) -> CrewRole | None:
         if not settings.crew_roles:

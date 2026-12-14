@@ -172,18 +172,22 @@ def create_user(
     return _user_from_row(user_id, organization_id, role, username)
 
 
-def _user_from_row(user_id: str, organization_id: str, role: str, username: str) -> User:
+def _user_from_row(
+    user_id: str, organization_id: str, role: str, username: str, disabled: int = 0
+) -> User:
     user = User()
     user.id = UserId(user_id)
     user.organization_id = OrganizationId(organization_id)
     user.role = cast(UserRole, role)
     user.username = username
+    user.disabled = bool(disabled)
     return user
 
 
 def get_user(tx: Transaction, organization_id: OrganizationId, user_id: UserId) -> User | None:
     row = tx.connection.execute(
-        "SELECT id, organization_id, role, username FROM users WHERE organization_id = ? AND id = ?",
+        """SELECT id, organization_id, role, username, disabled
+           FROM users WHERE organization_id = ? AND id = ?""",
         (organization_id, user_id),
     ).fetchone()
     return _user_from_row(*row) if row is not None else None
@@ -194,7 +198,7 @@ def list_users(
 ) -> list[User]:
     rows = tx.connection.execute(
         """
-        SELECT id, organization_id, role, username
+        SELECT id, organization_id, role, username, disabled
         FROM users WHERE organization_id = ? AND (? IS NULL OR role = ?)
         ORDER BY username
         """,
@@ -205,16 +209,59 @@ def list_users(
 
 def get_credentials(tx: Transaction, username: str) -> StoredCredentials | None:
     row = tx.connection.execute(
-        "SELECT id, organization_id, role, username, password_hash FROM users WHERE username = ?",
+        """SELECT id, organization_id, role, username, disabled, password_hash
+           FROM users WHERE username = ?""",
         (username,),
     ).fetchone()
     if row is None:
         return None
-    user_id, organization_id, role, stored_username, password_hash = row
+    *user_fields, password_hash = row
     credentials = StoredCredentials()
-    credentials.user = _user_from_row(user_id, organization_id, role, stored_username)
+    credentials.user = _user_from_row(*user_fields)
     credentials.password_hash = PasswordHash(password_hash)
     return credentials
+
+
+def set_user_disabled(tx: Transaction, user: User, disabled: bool) -> User:
+    tx.connection.execute(
+        "UPDATE users SET disabled = ? WHERE id = ? AND organization_id = ?",
+        (disabled, user.id, user.organization_id),
+    )
+    if disabled:
+        tx.connection.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user.id,))
+    user.disabled = disabled
+    return user
+
+
+def create_auth_session(
+    tx: Transaction, session_id: str, user_id: UserId, refresh_id: str, expires_at: int
+) -> None:
+    tx.connection.execute("DELETE FROM auth_sessions WHERE expires_at <= unixepoch()")
+    tx.connection.execute(
+        "INSERT INTO auth_sessions VALUES (?, ?, ?, ?)",
+        (session_id, user_id, refresh_id, expires_at),
+    )
+
+
+def get_auth_session(tx: Transaction, session_id: str, user_id: UserId) -> tuple[str, int] | None:
+    return tx.connection.execute(
+        """SELECT refresh_id, expires_at FROM auth_sessions
+           WHERE id = ? AND user_id = ? AND expires_at > unixepoch()""",
+        (session_id, user_id),
+    ).fetchone()
+
+
+def rotate_auth_session(tx: Transaction, session_id: str, user_id: UserId, refresh_id: str) -> None:
+    tx.connection.execute(
+        "UPDATE auth_sessions SET refresh_id = ? WHERE id = ? AND user_id = ?",
+        (refresh_id, session_id, user_id),
+    )
+
+
+def revoke_auth_session(tx: Transaction, session_id: str, user_id: UserId) -> None:
+    tx.connection.execute(
+        "DELETE FROM auth_sessions WHERE id = ? AND user_id = ?", (session_id, user_id)
+    )
 
 
 def create_crew_profile(
@@ -304,7 +351,7 @@ def list_crew_profiles(
         SELECT profile.id, profile.user_id, profile.role, profile.available, profile.skills
         FROM crew_member_profiles AS profile
         JOIN users ON users.id = profile.user_id
-        WHERE users.organization_id = ?
+        WHERE users.organization_id = ? AND users.disabled = 0
         ORDER BY profile.id
         """,
         (organization_id,),
@@ -355,7 +402,7 @@ def create_mission(
         """
         INSERT INTO missions (id, organization_id, mission_lead_id, state, positions)
         VALUES (?, ?, ?, 'created', ?)
-        RETURNING id, organization_id, mission_lead_id, state, approval_step, positions
+        RETURNING id, organization_id, mission_lead_id, state, approval_step, positions, rejected_at_index
         """,
         (str(uuid4()), organization_id, mission_lead_id, positions_json),
     ).fetchone()
@@ -367,7 +414,7 @@ def get_mission(
 ) -> Mission | None:
     row = tx.connection.execute(
         """
-        SELECT id, organization_id, mission_lead_id, state, approval_step, positions
+        SELECT id, organization_id, mission_lead_id, state, approval_step, positions, rejected_at_index
         FROM missions WHERE organization_id = ? AND id = ?
         """,
         (organization_id, mission_id),
@@ -385,7 +432,8 @@ def list_missions(
     serialized_states = json.dumps(states) if states is not None else None
     rows = tx.connection.execute(
         """
-        SELECT id, organization_id, mission_lead_id, state, approval_step, positions FROM missions
+        SELECT id, organization_id, mission_lead_id, state, approval_step, positions, rejected_at_index
+        FROM missions
         WHERE organization_id = ?
           AND (? IS NULL OR mission_lead_id = ?)
           AND (? IS NULL OR state IN (SELECT value FROM json_each(?)))
@@ -403,6 +451,7 @@ def _mission_from_row(
     state: MissionState,
     approval_step: str | None,
     positions_json: str,
+    rejected_at_index: int | None,
 ) -> Mission:
     mission = Mission()
     mission.id = MissionId(mission_id)
@@ -411,6 +460,7 @@ def _mission_from_row(
     mission.state = state
     mission.approval_step = ApprovalStep(approval_step) if approval_step is not None else None
     mission.positions = tuple(_position_from_json(values) for values in json.loads(positions_json))
+    mission.rejected_at_index = rejected_at_index
     return mission
 
 
@@ -434,14 +484,16 @@ def update_mission_status(
     mission_id: MissionId,
     state: MissionState,
     approval_step: ApprovalStep | None,
+    *,
+    rejected_at_index: int | None = None,
 ) -> Mission:
     row = tx.connection.execute(
         """
-        UPDATE missions SET state = ?, approval_step = ?
+        UPDATE missions SET state = ?, approval_step = ?, rejected_at_index = ?
         WHERE organization_id = ? AND id = ?
-        RETURNING id, organization_id, mission_lead_id, state, approval_step, positions
+        RETURNING id, organization_id, mission_lead_id, state, approval_step, positions, rejected_at_index
         """,
-        (state, approval_step, organization_id, mission_id),
+        (state, approval_step, rejected_at_index, organization_id, mission_id),
     ).fetchone()
     if row is None:
         raise LookupError("Mission not found in organization")
@@ -455,6 +507,12 @@ def create_assignment(
     position_id: PositionId,
     crew_member_profile_id: CrewMemberProfileId,
 ) -> Assignment:
+    tx.connection.execute(
+        """UPDATE assignments SET state = 'cancelled'
+           WHERE mission_id = (SELECT id FROM missions WHERE id = ? AND organization_id = ?)
+             AND crew_member_profile_id = ? AND state = 'created' AND expires_at <= unixepoch()""",
+        (mission_id, organization_id, crew_member_profile_id),
+    )
     row = tx.connection.execute(
         """
         INSERT INTO assignments (id, mission_id, position_id, crew_member_profile_id, state)
@@ -487,7 +545,7 @@ def get_assignment(
         """
         SELECT assignment.id, assignment.mission_id, assignment.position_id,
                assignment.crew_member_profile_id, assignment.state
-        FROM assignments AS assignment
+        FROM assignment_status AS assignment
         JOIN missions AS mission ON mission.id = assignment.mission_id
         WHERE mission.organization_id = ? AND assignment.id = ?
         """,
@@ -519,7 +577,7 @@ def list_assignments(
         f"""
         SELECT assignment.id, assignment.mission_id, assignment.position_id,
                assignment.crew_member_profile_id, assignment.state
-        FROM assignments AS assignment
+        FROM assignment_status AS assignment
         JOIN missions AS mission ON mission.id = assignment.mission_id
         WHERE {" AND ".join(conditions)}
         ORDER BY assignment.id
@@ -541,7 +599,7 @@ def list_crew_user_assignments(
         SELECT assignment.id, assignment.mission_id, assignment.position_id,
                assignment.crew_member_profile_id, assignment.state
         FROM crew_member_profiles AS profile
-        JOIN assignments AS assignment ON assignment.crew_member_profile_id = profile.id
+        JOIN assignment_status AS assignment ON assignment.crew_member_profile_id = profile.id
         JOIN missions AS mission ON mission.id = assignment.mission_id
         WHERE profile.user_id = ? AND mission.organization_id = ?
           AND (? IS NULL OR assignment.state = ?)
@@ -557,21 +615,21 @@ def update_assignment_state(
     organization_id: OrganizationId,
     assignment_id: AssignmentId,
     state: AssignmentState,
-) -> Assignment:
+) -> Assignment | None:
     row = tx.connection.execute(
         """
         UPDATE assignments SET state = ?
-        WHERE id = ? AND EXISTS (
+        WHERE id = ?
+          AND (? = 'cancelled' OR state <> 'created' OR expires_at > unixepoch())
+          AND EXISTS (
             SELECT 1 FROM missions
             WHERE missions.id = assignments.mission_id AND missions.organization_id = ?
         )
         RETURNING id, mission_id, position_id, crew_member_profile_id, state
         """,
-        (state, assignment_id, organization_id),
+        (state, assignment_id, state, organization_id),
     ).fetchone()
-    if row is None:
-        raise LookupError("Assignment not found in organization")
-    return _assignment_from_row(*row)
+    return _assignment_from_row(*row) if row is not None else None
 
 
 def cancel_mission_assignments(

@@ -13,7 +13,7 @@ def test_initialize_is_repeatable(tmp_path, monkeypatch) -> None:
     db.initialize()
     with db.transaction(write=True) as tx:
         version = tx.connection.execute("PRAGMA user_version").fetchone()
-        assert version == (2,)
+        assert version == (5,)
         assert tx.connection.execute("SELECT id FROM organizations").fetchall() == []
         tx.connection.execute("CREATE TABLE probe (value TEXT)")
         tx.connection.execute("INSERT INTO probe VALUES ('preserved')")
@@ -57,7 +57,7 @@ def test_initialize_upgrades_a_version_one_database(version_one_database):
     db.initialize(version_one_database)
 
     with db.transaction(database_path=version_one_database) as tx:
-        assert tx.connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert tx.connection.execute("PRAGMA user_version").fetchone() == (5,)
         assert tx.connection.execute("SELECT id FROM organizations").fetchall() == []
 
 
@@ -77,5 +77,35 @@ def test_failed_upgrade_rolls_back_schema_and_version(version_one_database, monk
 
     db.initialize(version_one_database)
     with db.transaction(database_path=version_one_database) as tx:
-        assert tx.connection.execute("PRAGMA user_version").fetchone() == (2,)
-        assert tx.connection.execute("SELECT id FROM organizations").fetchall() == []
+        assert tx.connection.execute("PRAGMA user_version").fetchone() == (5,)
+
+
+def test_upgrade_preserves_pending_invitations_from_version_two(tmp_path, monkeypatch):
+    path = tmp_path / "version-two.sqlite3"
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "_MIGRATIONS", migrations._MIGRATIONS[:2])
+        db.initialize(path)
+    with db.transaction(write=True, database_path=path) as tx:
+        tx.connection.execute("""INSERT INTO organizations VALUES ('org', 1, '["pilot"]', '[]', '[]')""")
+        tx.connection.execute("""
+            INSERT INTO users VALUES ('lead', 'org', 'mission_lead', 'Lead', 'test-hash'),
+                                     ('crew', 'org', 'crew_member', 'Crew', 'test-hash')
+        """)
+        tx.connection.execute("INSERT INTO crew_member_profiles VALUES ('profile', 'crew', 'pilot', 1, '[]')")
+        tx.connection.execute("""
+            INSERT INTO missions VALUES (
+                'mission', 'org', 'lead', 'pending_assignments', NULL,
+                '[{"id":"seat","role":"pilot","min_skills":[]}]'
+            )
+        """)
+        tx.connection.execute("INSERT INTO assignments VALUES ('invite', 'mission', 'seat', 'profile', 'created')")
+
+    db.initialize(path)
+
+    with db.transaction(database_path=path) as tx:
+        assert db.get_assignment(tx, "org", "invite").state == "created"
+        assert tx.connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert tx.connection.execute(
+            "SELECT expires_at > unixepoch() FROM assignments WHERE id = 'invite'"
+        ).fetchone() == (1,)
+        assert tx.connection.execute("SELECT id FROM organizations").fetchall() == [("org",)]

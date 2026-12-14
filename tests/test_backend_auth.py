@@ -1,7 +1,6 @@
 """Auth contracts exercised against mocked persistence, SQLite, and a local role-gated probe.
 
-The proposed refresh API returns access_token and refresh_token from signup and
-signin. refresh_access_token exchanges a refresh JWT for an access JWT.
+Signup, sign-in and refresh return an access and refresh JWT for a session.
 The JWT fixtures use HS256 with MISSION_CONTROL_JWT_SECRET.
 """
 
@@ -47,11 +46,15 @@ def auth_db(director):
         create_user=DEFAULT,
         get_credentials=DEFAULT,
         get_user=DEFAULT,
+        create_auth_session=DEFAULT,
+        get_auth_session=DEFAULT,
+        rotate_auth_session=DEFAULT,
     ) as mocks:
         store = SimpleNamespace(**mocks)
         store.tx = store.transaction.return_value.__enter__.return_value
         store.get_credentials.return_value = None
         store.get_user.side_effect = find_user
+        store.get_auth_session.return_value = ("test-refresh-id", int(datetime.now(UTC).timestamp()) + 7200)
         yield store
 
 
@@ -125,9 +128,7 @@ def test_signup_persists_an_organization_and_director(signup_db, settings):
     _assert_token_pair(tokens, director)
 
 
-def test_signup_rolls_back_both_records_without_issuing_tokens_if_commit_fails(
-    signup_db, settings, monkeypatch
-):
+def test_signup_rolls_back_all_records_if_commit_fails(signup_db, settings):
     with db.transaction(write=True) as tx:
         # Defer the forced failure until both signup inserts have run.
         tx.connection.execute("""
@@ -142,16 +143,13 @@ def test_signup_rolls_back_both_records_without_issuing_tokens_if_commit_fails(
                 INSERT INTO signup_commit_probe (user_id) VALUES ('missing-user');
             END
         """)
-    issue_tokens = Mock(wraps=backend._issue_token_pair)
-    monkeypatch.setattr(backend, "_issue_token_pair", issue_tokens)
-
     with pytest.raises(IntegrityError, match="FOREIGN KEY constraint failed"):
         backend.signup_director(USERNAME, PASSWORD, settings)
 
-    issue_tokens.assert_not_called()
     with db.transaction() as tx:
         assert tx.connection.execute("SELECT id FROM organizations").fetchall() == []
         assert tx.connection.execute("SELECT id FROM users").fetchall() == []
+        assert tx.connection.execute("SELECT id FROM auth_sessions").fetchall() == []
 
 
 @pytest.mark.parametrize(
@@ -218,7 +216,7 @@ def test_signup_rejects_a_username_already_registered_in_another_organization(
     auth_db.get_credentials.return_value = _credentials(director)
     auth_db.create_user.side_effect = IntegrityError("UNIQUE constraint failed: users.username")
     issue_token = Mock()
-    monkeypatch.setattr(backend, "_issue_token", issue_token)
+    monkeypatch.setattr(backend, "_start_session", issue_token)
 
     with pytest.raises(backend.ConflictError):
         backend.signup_director(USERNAME, PASSWORD, settings)
@@ -247,7 +245,7 @@ def test_signin_rejects_invalid_credentials(auth_db, director, monkeypatch, know
     verify_password = Mock(return_value=False)
     issue_token = Mock()
     monkeypatch.setattr(backend, "_verify_password", verify_password)
-    monkeypatch.setattr(backend, "_issue_token", issue_token)
+    monkeypatch.setattr(backend, "_start_session", issue_token)
 
     with pytest.raises(backend.AuthenticationError):
         backend.signin(USERNAME, "incorrect password")
@@ -312,11 +310,15 @@ def jwt_claims(director):
         "role": director.role,
         "token_type": "access",
         "exp": int(datetime.now(UTC).timestamp()) + 3600,
+        "sid": "test-session",
+        "jti": "test-refresh-id",
     }
 
 
-def test_issue_access_token_signs_the_account_claims(director):
-    _assert_token_claims(backend._issue_token(director), director, "access")
+def test_issue_access_token_signs_the_account_claims(director, jwt_claims):
+    tokens = backend._issue_token_pair(director, "test-session", "test-refresh-id", jwt_claims["exp"])
+    claims = _assert_token_claims(tokens.access_token, director, "access")
+    assert claims["sid"] == tokens.session_id == "test-session"
 
 
 def test_authenticate_looks_up_the_user_in_the_claimed_organization(auth_db, director, jwt_claims):
@@ -339,7 +341,7 @@ def test_authenticate_rejects_an_untrusted_signature(auth_db, jwt_claims):
         backend._authenticate(token)
 
 
-@pytest.mark.parametrize("claim", ["sub", "organization_id", "role", "token_type", "exp"])
+@pytest.mark.parametrize("claim", ["sub", "organization_id", "role", "token_type", "exp", "sid", "jti"])
 def test_authenticate_requires_claims_even_when_the_signature_is_valid(
     auth_db, jwt_claims, claim
 ):
@@ -399,10 +401,12 @@ def test_refresh_renews_access_after_expiry_for_the_same_account(auth_db, direct
     with pytest.raises(backend.AuthenticationError):
         backend._authenticate(expired_access)
 
-    renewed_access = backend.refresh_access_token(refresh_token)
+    renewed = backend.refresh_access_token(refresh_token)
 
-    _assert_token_claims(renewed_access, director, "access")
-    _assert_context(backend._authenticate(renewed_access), director)
+    _assert_token_pair(renewed, director)
+    assert renewed.refresh_token != refresh_token
+    assert _assert_token_claims(renewed.refresh_token, director, "refresh")["sid"] == jwt_claims["sid"]
+    _assert_context(backend._authenticate(renewed.access_token), director)
 
 
 @pytest.mark.parametrize(
