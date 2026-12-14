@@ -1,4 +1,4 @@
-"""Auth contracts exercised against mocked persistence and a local role-gated probe.
+"""Auth contracts exercised against mocked persistence, SQLite, and a local role-gated probe.
 
 The proposed refresh API returns access_token and refresh_token from signup and
 signin. refresh_access_token exchanges a refresh JWT for an access JWT.
@@ -18,7 +18,7 @@ from unittest.mock import DEFAULT, Mock, patch
 import pytest
 
 from mission_control import backend, db
-from mission_control.models import Organization, OrganizationSettings, SkillDefinition, User
+from mission_control.models import OrganizationSettings, SkillDefinition, User
 
 
 USERNAME = "flight-user"
@@ -100,34 +100,58 @@ def _assert_context(context, user):
     )
 
 
-def test_signup_creates_a_director_and_organization_in_one_transaction(
-    auth_db, director, settings, monkeypatch
-):
-    organization = Organization()
-    organization.id = ORGANIZATION_ID
-    organization.settings = settings
-    auth_db.create_organization.return_value = organization
-    auth_db.create_user.return_value = director
-    hash_password = Mock(return_value=STORED_HASH)
-    monkeypatch.setattr(backend, "_hash_password", hash_password)
-    issue_token = backend._issue_token
+@pytest.fixture
+def signup_db(tmp_path, monkeypatch):
+    monkeypatch.setenv(db.DATABASE_PATH_ENV, str(tmp_path / "signup.sqlite3"))
+    db.initialize()
 
-    def issue_after_commit(user):
-        auth_db.transaction.return_value.__exit__.assert_called_once_with(None, None, None)
-        return issue_token(user)
 
-    monkeypatch.setattr(backend, "_issue_token", issue_after_commit)
-
+def test_signup_persists_an_organization_and_director(signup_db, settings):
     tokens = backend.signup_director(USERNAME, PASSWORD, settings)
 
-    hash_password.assert_called_once_with(PASSWORD)
-    auth_db.transaction.assert_called_once_with(write=True)
-    auth_db.create_organization.assert_called_once_with(auth_db.tx, settings)
-    assert settings.approval_steps == ("review", "clearance")
-    auth_db.create_user.assert_called_once_with(
-        auth_db.tx, ORGANIZATION_ID, "director", USERNAME, STORED_HASH
-    )
+    with db.transaction() as tx:
+        credentials = db.get_credentials(tx, USERNAME)
+        assert credentials is not None
+        director = credentials.user
+        row = tx.connection.execute(
+            "SELECT approval_steps FROM organizations WHERE id = ?",
+            (director.organization_id,),
+        ).fetchone()
+
+    assert director.role == "director"
+    assert backend._verify_password(PASSWORD, credentials.password_hash)
+    assert row is not None
+    assert json.loads(row[0]) == ["review", "clearance"]
     _assert_token_pair(tokens, director)
+
+
+def test_signup_rolls_back_both_records_without_issuing_tokens_if_commit_fails(
+    signup_db, settings, monkeypatch
+):
+    with db.transaction(write=True) as tx:
+        # Defer the forced failure until both signup inserts have run.
+        tx.connection.execute("""
+            CREATE TABLE signup_commit_probe (
+                user_id TEXT NOT NULL REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED
+            )
+        """)
+        tx.connection.execute("""
+            CREATE TRIGGER fail_signup_commit
+            AFTER INSERT ON users
+            BEGIN
+                INSERT INTO signup_commit_probe (user_id) VALUES ('missing-user');
+            END
+        """)
+    issue_tokens = Mock(wraps=backend._issue_token_pair)
+    monkeypatch.setattr(backend, "_issue_token_pair", issue_tokens)
+
+    with pytest.raises(IntegrityError, match="FOREIGN KEY constraint failed"):
+        backend.signup_director(USERNAME, PASSWORD, settings)
+
+    issue_tokens.assert_not_called()
+    with db.transaction() as tx:
+        assert tx.connection.execute("SELECT id FROM organizations").fetchall() == []
+        assert tx.connection.execute("SELECT id FROM users").fetchall() == []
 
 
 @pytest.mark.parametrize(
