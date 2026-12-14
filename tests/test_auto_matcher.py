@@ -4,6 +4,7 @@ from inspect import signature
 from unittest.mock import patch
 
 import pytest
+from ortools.sat.python import cp_model
 
 from mission_control import auto_matcher
 from mission_control.auto_matcher import MatchCrewMember, MatchMission
@@ -271,4 +272,19 @@ def test_solver_timeout_without_a_solution_returns_the_greedy_plan(scarce_crew) 
     assert call.arguments["staffing_upper_bound"] == 2
     assert call.arguments["time_limit_seconds"] == budget
     assert call.arguments["target_optimality"] == 0.95
+    assert _assignments(plan) == MIXED_MISSION_PLAN
+
+
+def test_cp_sat_unknown_status_returns_the_greedy_plan(scarce_crew) -> None:
+    missions, crew = scarce_crew
+    budget = 0.01
+
+    with patch.object(
+        cp_model.CpSolver, "solve", autospec=True, return_value=cp_model.UNKNOWN
+    ) as solve:
+        plan = auto_matcher.match(missions, crew, time_limit_seconds=budget)
+
+    solve.assert_called_once()
+    solver = solve.call_args.args[0]
+    assert solver.parameters.max_time_in_seconds == budget
     assert _assignments(plan) == MIXED_MISSION_PLAN

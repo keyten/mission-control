@@ -1,5 +1,9 @@
 """Exercise the token-first backend API against a migrated SQLite file."""
 
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from threading import Barrier
+
 import pytest
 
 from mission_control import backend
@@ -487,16 +491,29 @@ def test_mission_lead_cannot_use_foreign_mission_position_or_profile_ids(
     assert backend.list_mission_assignments(lead.token, own_mission.id) == []
 
 
-def test_mission_lead_can_only_see_their_own_missions(director, lead, create_account):
+def test_mission_lead_can_only_access_their_own_missions(
+    director, lead, create_account, register_crew
+):
     colleague = create_account(director, "another-lead", "mission_lead")
+    _, profile = register_crew(director, "pilot", "pilot", navigation=3)
     own_mission = backend.create_mission(lead.token, _mission_positions())
     colleague_mission = backend.create_mission(colleague.token, _mission_positions())
+    colleague_seat = _seat(colleague_mission, "pilot")
 
     assert [mission.id for mission in backend.list_missions(lead.token, state="created")] == [
         own_mission.id
     ]
-    with pytest.raises(backend.NotFoundError):
-        backend.get_mission(lead.token, colleague_mission.id)
+    for operation, arguments in (
+        (backend.get_mission, (colleague_mission.id,)),
+        (backend.list_mission_assignments, (colleague_mission.id,)),
+        (backend.recommend_crew, (colleague_mission.id,)),
+        (backend.list_eligible_crew, (colleague_mission.id, colleague_seat)),
+        (backend.send_assignment, (colleague_mission.id, colleague_seat, profile.id)),
+    ):
+        with pytest.raises(backend.NotFoundError):
+            operation(lead.token, *arguments)
+
+    assert backend.list_mission_assignments(colleague.token, colleague_mission.id) == []
     created = backend.list_organization_missions(director, state="created")
     assert {mission.id for mission in created} == {own_mission.id, colleague_mission.id}
 
@@ -523,3 +540,234 @@ def test_crew_member_cannot_read_or_respond_to_a_foreign_assignment(
     assigned_mission = backend.get_assigned_mission(foreign_crew.token, foreign_invite.id)
     assert assigned_mission.id == foreign_mission.id
     assert _statuses(backend.list_assignments(foreign_crew.token)) == {foreign_invite.id: "created"}
+
+
+def test_unavailable_crew_cannot_accept_an_existing_invitation(director, lead, register_crew):
+    pilot, profile = register_crew(director, "pilot", "pilot", navigation=3)
+    _, medic = register_crew(director, "medic", "medic", radio=2)
+    mission = backend.create_mission(lead.token, _mission_positions())
+    invitation = backend.send_assignment(lead.token, mission.id, _seat(mission, "pilot"), profile.id)
+    medic_invitation = backend.send_assignment(
+        lead.token, mission.id, _seat(mission, "medic"), medic.id
+    )
+    backend.set_availability(pilot.token, False)
+
+    with pytest.raises(backend.ConflictError):
+        backend.accept_assignment(pilot.token, invitation.id)
+
+    assert backend.get_mission(lead.token, mission.id).state == "pending_assignments"
+    assert _statuses(backend.list_mission_assignments(lead.token, mission.id)) == {
+        invitation.id: "created",
+        medic_invitation.id: "created",
+    }
+    assert backend.get_crew_profile(pilot.token).available is False
+
+
+def test_crew_member_cannot_receive_invitations_for_two_positions_on_one_mission(
+    director, lead, register_crew
+):
+    _, profile = register_crew(director, "pilot", "pilot")
+    mission = backend.create_mission(lead.token, (_position("pilot"), _position("pilot")))
+    first, second = mission.positions
+    invitation = backend.send_assignment(lead.token, mission.id, first.id, profile.id)
+
+    with pytest.raises(backend.ConflictError):
+        backend.send_assignment(lead.token, mission.id, second.id, profile.id)
+
+    assert _statuses(backend.list_mission_assignments(lead.token, mission.id)) == {
+        invitation.id: "created"
+    }
+    assert backend.get_mission(lead.token, mission.id).state == "created"
+
+
+@pytest.mark.parametrize("same_position", [True, False], ids=["one-position", "one-crew-member"])
+def test_competing_acceptances_cannot_create_duplicate_commitments(
+    create_organization, create_account, register_crew, same_position
+):
+    director = create_organization("director", crew_size=1).access_token
+    lead = create_account(director, "lead", "mission_lead")
+    first_crew, first_profile = register_crew(director, "first-pilot", "pilot")
+    first_mission = backend.create_mission(lead.token, (_position("pilot"),))
+    if same_position:
+        second_crew, second_profile = register_crew(director, "second-pilot", "pilot")
+        second_mission = first_mission
+    else:
+        second_crew, second_profile = first_crew, first_profile
+        second_mission = backend.create_mission(lead.token, (_position("pilot"),))
+
+    first = backend.send_assignment(
+        lead.token, first_mission.id, _seat(first_mission, "pilot"), first_profile.id
+    )
+    second = backend.send_assignment(
+        lead.token, second_mission.id, _seat(second_mission, "pilot"), second_profile.id
+    )
+    start = Barrier(2, timeout=10)
+
+    def accept(token, assignment_id):
+        start.wait()
+        try:
+            return backend.accept_assignment(token, assignment_id)
+        except backend.ConflictError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = (
+            pool.submit(accept, first_crew.token, first.id),
+            pool.submit(accept, second_crew.token, second.id),
+        )
+        outcomes = [attempt.result(timeout=15) for attempt in attempts]
+
+    winner, = (assignment for assignment in outcomes if assignment is not None)
+    assert winner.id in (first.id, second.id)
+    for mission_id in {first_mission.id, second_mission.id}:
+        assignments = [item for item in (first, second) if item.mission_id == mission_id]
+        losing_state = "cancelled" if same_position else "created"
+        assert _statuses(backend.list_mission_assignments(lead.token, mission_id)) == {
+            item.id: "accepted" if item.id == winner.id else losing_state for item in assignments
+        }
+        expected_state = (
+            "pending_approval" if mission_id == winner.mission_id else "pending_assignments"
+        )
+        assert backend.get_mission(lead.token, mission_id).state == expected_state
+
+
+def test_crew_member_cannot_read_or_respond_to_a_teammates_assignment(
+    director, lead, register_crew
+):
+    pilot, profile = register_crew(director, "pilot", "pilot", navigation=3)
+    other, _ = register_crew(director, "other-pilot", "pilot", navigation=3)
+    mission = backend.create_mission(lead.token, _mission_positions())
+    invitation = backend.send_assignment(lead.token, mission.id, _seat(mission, "pilot"), profile.id)
+
+    assert backend.list_assignments(other.token) == []
+    for operation in (
+        backend.get_assigned_mission,
+        backend.accept_assignment,
+        backend.reject_assignment,
+    ):
+        with pytest.raises(backend.NotFoundError):
+            operation(other.token, invitation.id)
+
+    assert backend.get_assigned_mission(pilot.token, invitation.id).id == mission.id
+    assert _statuses(backend.list_assignments(pilot.token)) == {invitation.id: "created"}
+    assert backend.get_mission(lead.token, mission.id).state == "created"
+
+
+def test_write_operations_reject_other_account_roles(
+    create_organization, create_account, register_crew
+):
+    director = create_organization("director", crew_size=1).access_token
+    lead = create_account(director, "lead", "mission_lead")
+    committed, committed_profile = register_crew(director, "committed", "pilot")
+    invited, invited_profile = register_crew(director, "invited", "pilot")
+    positions = (_position("pilot"),)
+    reviewing = backend.create_mission(lead.token, positions)
+    staffing = backend.create_mission(lead.token, positions)
+    open_mission = backend.create_mission(lead.token, positions)
+    accepted = backend.send_assignment(
+        lead.token, reviewing.id, _seat(reviewing, "pilot"), committed_profile.id
+    )
+    backend.accept_assignment(committed.token, accepted.id)
+    pending = backend.send_assignment(
+        lead.token, staffing.id, _seat(staffing, "pilot"), invited_profile.id
+    )
+
+    operations_by_role = {
+        "director": (
+            (backend.create_mission_lead, ("unauthorized-lead", "test password")),
+            (backend.create_crew_member, ("unauthorized-crew", "test password")),
+            (backend.approve_mission, (reviewing.id,)),
+            (backend.reject_mission, (reviewing.id,)),
+        ),
+        "mission_lead": (
+            (backend.create_mission, (positions,)),
+            (
+                backend.send_assignment,
+                (open_mission.id, _seat(open_mission, "pilot"), invited_profile.id),
+            ),
+        ),
+        "crew_member": (
+            (partial(backend.create_crew_profile, available=True), ("pilot", ())),
+            (backend.set_availability, (False,)),
+            (backend.accept_assignment, (pending.id,)),
+            (backend.reject_assignment, (pending.id,)),
+        ),
+    }
+    tokens_by_role = {
+        "director": director,
+        "mission_lead": lead.token,
+        "crew_member": invited.token,
+    }
+    for allowed_role, operations in operations_by_role.items():
+        for role, token in tokens_by_role.items():
+            if role != allowed_role:
+                for operation, arguments in operations:
+                    with pytest.raises(backend.AuthorizationError):
+                        operation(token, *arguments)
+
+    assert {user.username for user in backend.list_users(director)} == {
+        "director", "lead", "committed", "invited"
+    }
+    missions = backend.list_organization_missions(director)
+    assert {mission.id: mission.state for mission in missions} == {
+        reviewing.id: "pending_approval",
+        staffing.id: "pending_assignments",
+        open_mission.id: "created",
+    }
+    assert _statuses(backend.list_mission_assignments(lead.token, reviewing.id)) == {
+        accepted.id: "accepted"
+    }
+    assert _statuses(backend.list_mission_assignments(lead.token, staffing.id)) == {
+        pending.id: "created"
+    }
+    assert backend.list_mission_assignments(lead.token, open_mission.id) == []
+    assert backend.get_crew_profile(invited.token).available is True
+
+
+def test_real_matcher_coordinates_leads_after_a_crew_member_withdraws(
+    director, lead, create_account, register_crew
+):
+    other_lead = create_account(director, "other-lead", "mission_lead")
+    withdrawn, withdrawn_profile = register_crew(director, "specialist-pilot", "pilot", navigation=5)
+    committed, committed_profile = register_crew(director, "committed-medic", "medic", radio=4)
+    first = backend.create_mission(
+        lead.token, (_position("pilot", navigation=3), _position("medic", radio=4))
+    )
+    second = backend.create_mission(
+        lead.token, (_position("pilot", navigation=5), _position("medic", radio=2))
+    )
+    competing = backend.create_mission(
+        other_lead.token, (_position("pilot", navigation=3), _position("pilot", navigation=3))
+    )
+    pilot_invitation = backend.send_assignment(
+        lead.token, first.id, _seat(first, "pilot"), withdrawn_profile.id
+    )
+    medic_invitation = backend.send_assignment(
+        lead.token, first.id, _seat(first, "medic"), committed_profile.id
+    )
+    backend.accept_assignment(withdrawn.token, pilot_invitation.id)
+    backend.reject_assignment(withdrawn.token, pilot_invitation.id)
+    backend.accept_assignment(committed.token, medic_invitation.id)
+
+    assert backend.recommend_crew(lead.token, first.id) is None
+    assert backend.recommend_crew(lead.token, second.id) is None
+
+    _, replacement = register_crew(director, "replacement-pilot", "pilot", navigation=3)
+    _, free_medic = register_crew(director, "free-medic", "medic", radio=2)
+
+    first_plan = backend.recommend_crew(lead.token, first.id)
+    assert first_plan is not None and first_plan.mission_id == first.id
+    assert {
+        item.position_id: item.crew_member_profile_id for item in first_plan.positions
+    } == {_seat(first, "pilot"): replacement.id}
+    second_plan = backend.recommend_crew(lead.token, second.id)
+    assert second_plan is not None and second_plan.mission_id == second.id
+    assert {
+        item.position_id: item.crew_member_profile_id for item in second_plan.positions
+    } == {
+        _seat(second, "pilot"): withdrawn_profile.id,
+        _seat(second, "medic"): free_medic.id,
+    }
+
+    # Both eligible pilots are needed to staff the two missions in the plan.
+    assert backend.recommend_crew(other_lead.token, competing.id) is None
