@@ -69,6 +69,7 @@ def match(
     A zero budget uses greedy only. None allows CP-SAT to run without a time
     limit if the greedy count falls short of the target fraction of the bound.
     The budget applies to the solver after preprocessing and model construction.
+    Configured role and skill names are compared as stored.
     """
     if time_limit_seconds is not None:
         _validate_number(time_limit_seconds, "Time limit")
@@ -106,8 +107,11 @@ def _should_solve(
     return upper > lower and time_limit_seconds != 0 and lower / upper < target_optimality
 
 
-def _validate_name(value: str, label: str) -> None:
-    if not isinstance(value, str) or not value or value != value.strip():
+def _validate_name(value: str, label: str, *, allow_surrounding_whitespace: bool = False) -> None:
+    if allow_surrounding_whitespace:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{label} must be a nonblank string")
+    elif not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f"{label} must be a nonempty string without surrounding whitespace")
 
 
@@ -120,7 +124,7 @@ def _validate_number(value: int | float, label: str) -> None:
 def _skill_map(values: Iterable[tuple[SkillName, int | float]]) -> _Skills:
     skills: _Skills = {}
     for name, level in values:
-        _validate_name(name, "Skill name")
+        _validate_name(name, "Skill name", allow_surrounding_whitespace=True)
         _validate_number(level, "Skill level or minimum")
         if name in skills:
             raise ValueError(f"Duplicate skill: {name}")
@@ -140,7 +144,7 @@ def _snapshot_missions(
         positions: dict[PositionId, _Slot] = {}
         for position in mission.open_positions:
             _validate_name(position.id, "Position ID")
-            _validate_name(position.role, "Position role")
+            _validate_name(position.role, "Position role", allow_surrounding_whitespace=True)
             if position.id in positions:
                 raise ValueError(
                     f"Duplicate position ID in mission {mission.mission_id}: {position.id}"
@@ -163,7 +167,7 @@ def _snapshot_people(
     for member in crew_members:
         profile = member.profile
         _validate_name(profile.id, "Crew profile ID")
-        _validate_name(profile.role, "Crew role")
+        _validate_name(profile.role, "Crew role", allow_surrounding_whitespace=True)
         if profile.id in seen:
             raise ValueError(f"Duplicate crew profile ID: {profile.id}")
         seen.add(profile.id)

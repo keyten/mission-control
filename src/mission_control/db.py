@@ -225,25 +225,91 @@ def create_crew_profile(
     skills: tuple[CrewSkill, ...],
     available: bool,
 ) -> CrewMemberProfile:
-    ...
+    row = tx.connection.execute(
+        """
+        INSERT INTO crew_member_profiles (id, user_id, role, available, skills)
+        SELECT ?, id, ?, ?, ? FROM users WHERE id = ? AND organization_id = ?
+        RETURNING id, user_id, role, available, skills
+        """,
+        (
+            str(uuid4()),
+            role,
+            available,
+            json.dumps([
+                {"skill_name": skill.skill_name, "value": skill.value} for skill in skills
+            ]),
+            user_id,
+            organization_id,
+        ),
+    ).fetchone()
+    if row is None:
+        raise LookupError("Crew user not found in organization")
+    return _crew_profile_from_row(*row)
+
+
+def _crew_profile_from_row(
+    profile_id: str, user_id: str, role: str, available: int, skills_json: str
+) -> CrewMemberProfile:
+    skills = []
+    for values in json.loads(skills_json):
+        skill = CrewSkill()
+        skill.skill_name = SkillName(values["skill_name"])
+        skill.value = values["value"]
+        skills.append(skill)
+
+    profile = CrewMemberProfile()
+    profile.id = CrewMemberProfileId(profile_id)
+    profile.user_id = UserId(user_id)
+    profile.role = CrewRole(role)
+    profile.available = bool(available)
+    profile.skills = tuple(skills)
+    return profile
 
 
 def get_crew_profile(
     tx: Transaction, organization_id: OrganizationId, profile_id: CrewMemberProfileId
 ) -> CrewMemberProfile | None:
-    ...
+    row = tx.connection.execute(
+        """
+        SELECT profile.id, profile.user_id, profile.role, profile.available, profile.skills
+        FROM crew_member_profiles AS profile
+        JOIN users ON users.id = profile.user_id
+        WHERE users.organization_id = ? AND profile.id = ?
+        """,
+        (organization_id, profile_id),
+    ).fetchone()
+    return _crew_profile_from_row(*row) if row is not None else None
 
 
 def get_crew_profile_by_user(
     tx: Transaction, organization_id: OrganizationId, user_id: UserId
 ) -> CrewMemberProfile | None:
-    ...
+    row = tx.connection.execute(
+        """
+        SELECT profile.id, profile.user_id, profile.role, profile.available, profile.skills
+        FROM crew_member_profiles AS profile
+        JOIN users ON users.id = profile.user_id
+        WHERE users.organization_id = ? AND profile.user_id = ?
+        """,
+        (organization_id, user_id),
+    ).fetchone()
+    return _crew_profile_from_row(*row) if row is not None else None
 
 
 def list_crew_profiles(
     tx: Transaction, organization_id: OrganizationId
 ) -> list[CrewMemberProfile]:
-    ...
+    rows = tx.connection.execute(
+        """
+        SELECT profile.id, profile.user_id, profile.role, profile.available, profile.skills
+        FROM crew_member_profiles AS profile
+        JOIN users ON users.id = profile.user_id
+        WHERE users.organization_id = ?
+        ORDER BY profile.id
+        """,
+        (organization_id,),
+    )
+    return [_crew_profile_from_row(*row) for row in rows]
 
 
 def update_crew_availability(
@@ -252,7 +318,20 @@ def update_crew_availability(
     profile_id: CrewMemberProfileId,
     available: bool,
 ) -> CrewMemberProfile:
-    ...
+    row = tx.connection.execute(
+        """
+        UPDATE crew_member_profiles SET available = ?
+        WHERE id = ? AND EXISTS (
+            SELECT 1 FROM users
+            WHERE users.id = crew_member_profiles.user_id AND users.organization_id = ?
+        )
+        RETURNING id, user_id, role, available, skills
+        """,
+        (available, profile_id, organization_id),
+    ).fetchone()
+    if row is None:
+        raise LookupError("Crew profile not found in organization")
+    return _crew_profile_from_row(*row)
 
 
 def create_mission(
@@ -261,13 +340,39 @@ def create_mission(
     mission_lead_id: UserId,
     positions: tuple[PositionRequirements, ...],
 ) -> Mission:
-    ...
+    positions_json = json.dumps([
+        {
+            "id": str(uuid4()),
+            "role": position.role,
+            "min_skills": [
+                {"skill_name": skill.skill_name, "min_value": skill.min_value}
+                for skill in position.min_skills
+            ],
+        }
+        for position in positions
+    ])
+    row = tx.connection.execute(
+        """
+        INSERT INTO missions (id, organization_id, mission_lead_id, state, positions)
+        VALUES (?, ?, ?, 'created', ?)
+        RETURNING id, organization_id, mission_lead_id, state, approval_step, positions
+        """,
+        (str(uuid4()), organization_id, mission_lead_id, positions_json),
+    ).fetchone()
+    return _mission_from_row(*row)
 
 
 def get_mission(
     tx: Transaction, organization_id: OrganizationId, mission_id: MissionId
 ) -> Mission | None:
-    ...
+    row = tx.connection.execute(
+        """
+        SELECT id, organization_id, mission_lead_id, state, approval_step, positions
+        FROM missions WHERE organization_id = ? AND id = ?
+        """,
+        (organization_id, mission_id),
+    ).fetchone()
+    return _mission_from_row(*row) if row is not None else None
 
 
 def list_missions(
@@ -280,7 +385,7 @@ def list_missions(
     serialized_states = json.dumps(states) if states is not None else None
     rows = tx.connection.execute(
         """
-        SELECT id, mission_lead_id, state, approval_step, positions FROM missions
+        SELECT id, organization_id, mission_lead_id, state, approval_step, positions FROM missions
         WHERE organization_id = ?
           AND (? IS NULL OR mission_lead_id = ?)
           AND (? IS NULL OR state IN (SELECT value FROM json_each(?)))
@@ -288,17 +393,25 @@ def list_missions(
         """,
         (organization_id, mission_lead_id, mission_lead_id, serialized_states, serialized_states),
     )
-    missions = []
-    for mission_id, lead_id, state, approval_step, positions in rows:
-        mission = Mission()
-        mission.id = MissionId(mission_id)
-        mission.organization_id = organization_id
-        mission.mission_lead_id = UserId(lead_id)
-        mission.state = state
-        mission.approval_step = ApprovalStep(approval_step) if approval_step is not None else None
-        mission.positions = tuple(_position_from_json(values) for values in json.loads(positions))
-        missions.append(mission)
-    return missions
+    return [_mission_from_row(*row) for row in rows]
+
+
+def _mission_from_row(
+    mission_id: str,
+    organization_id: str,
+    lead_id: str,
+    state: MissionState,
+    approval_step: str | None,
+    positions_json: str,
+) -> Mission:
+    mission = Mission()
+    mission.id = MissionId(mission_id)
+    mission.organization_id = OrganizationId(organization_id)
+    mission.mission_lead_id = UserId(lead_id)
+    mission.state = state
+    mission.approval_step = ApprovalStep(approval_step) if approval_step is not None else None
+    mission.positions = tuple(_position_from_json(values) for values in json.loads(positions_json))
+    return mission
 
 
 def _position_from_json(values: dict) -> MissionPosition:
@@ -322,7 +435,17 @@ def update_mission_status(
     state: MissionState,
     approval_step: ApprovalStep | None,
 ) -> Mission:
-    ...
+    row = tx.connection.execute(
+        """
+        UPDATE missions SET state = ?, approval_step = ?
+        WHERE organization_id = ? AND id = ?
+        RETURNING id, organization_id, mission_lead_id, state, approval_step, positions
+        """,
+        (state, approval_step, organization_id, mission_id),
+    ).fetchone()
+    if row is None:
+        raise LookupError("Mission not found in organization")
+    return _mission_from_row(*row)
 
 
 def create_assignment(
@@ -332,13 +455,45 @@ def create_assignment(
     position_id: PositionId,
     crew_member_profile_id: CrewMemberProfileId,
 ) -> Assignment:
-    ...
+    row = tx.connection.execute(
+        """
+        INSERT INTO assignments (id, mission_id, position_id, crew_member_profile_id, state)
+        SELECT ?, id, ?, ?, 'created' FROM missions WHERE id = ? AND organization_id = ?
+        RETURNING id, mission_id, position_id, crew_member_profile_id, state
+        """,
+        (str(uuid4()), position_id, crew_member_profile_id, mission_id, organization_id),
+    ).fetchone()
+    if row is None:
+        raise LookupError("Mission not found in organization")
+    return _assignment_from_row(*row)
+
+
+def _assignment_from_row(
+    assignment_id: str, mission_id: str, position_id: str, profile_id: str, state: AssignmentState
+) -> Assignment:
+    assignment = Assignment()
+    assignment.id = AssignmentId(assignment_id)
+    assignment.mission_id = MissionId(mission_id)
+    assignment.position_id = PositionId(position_id)
+    assignment.crew_member_profile_id = CrewMemberProfileId(profile_id)
+    assignment.state = state
+    return assignment
 
 
 def get_assignment(
     tx: Transaction, organization_id: OrganizationId, assignment_id: AssignmentId
 ) -> Assignment | None:
-    ...
+    row = tx.connection.execute(
+        """
+        SELECT assignment.id, assignment.mission_id, assignment.position_id,
+               assignment.crew_member_profile_id, assignment.state
+        FROM assignments AS assignment
+        JOIN missions AS mission ON mission.id = assignment.mission_id
+        WHERE mission.organization_id = ? AND assignment.id = ?
+        """,
+        (organization_id, assignment_id),
+    ).fetchone()
+    return _assignment_from_row(*row) if row is not None else None
 
 
 def list_assignments(
@@ -349,7 +504,29 @@ def list_assignments(
     crew_member_profile_id: CrewMemberProfileId | None = None,
     states: tuple[AssignmentState, ...] | None = None,
 ) -> list[Assignment]:
-    ...
+    conditions = ["mission.organization_id = ?"]
+    parameters: list[str] = [organization_id]
+    if mission_id is not None:
+        conditions.append("assignment.mission_id = ?")
+        parameters.append(mission_id)
+    if crew_member_profile_id is not None:
+        conditions.append("assignment.crew_member_profile_id = ?")
+        parameters.append(crew_member_profile_id)
+    if states is not None:
+        conditions.append("assignment.state IN (SELECT value FROM json_each(?))")
+        parameters.append(json.dumps(states))
+    rows = tx.connection.execute(
+        f"""
+        SELECT assignment.id, assignment.mission_id, assignment.position_id,
+               assignment.crew_member_profile_id, assignment.state
+        FROM assignments AS assignment
+        JOIN missions AS mission ON mission.id = assignment.mission_id
+        WHERE {" AND ".join(conditions)}
+        ORDER BY assignment.id
+        """,
+        parameters,
+    )
+    return [_assignment_from_row(*row) for row in rows]
 
 
 def list_crew_user_assignments(
@@ -372,16 +549,7 @@ def list_crew_user_assignments(
         """,
         (user_id, organization_id, state, state),
     )
-    assignments = []
-    for assignment_id, mission_id, position_id, profile_id, assignment_state in rows:
-        assignment = Assignment()
-        assignment.id = AssignmentId(assignment_id)
-        assignment.mission_id = MissionId(mission_id)
-        assignment.position_id = PositionId(position_id)
-        assignment.crew_member_profile_id = CrewMemberProfileId(profile_id)
-        assignment.state = assignment_state
-        assignments.append(assignment)
-    return assignments
+    return [_assignment_from_row(*row) for row in rows]
 
 
 def update_assignment_state(
@@ -390,7 +558,20 @@ def update_assignment_state(
     assignment_id: AssignmentId,
     state: AssignmentState,
 ) -> Assignment:
-    ...
+    row = tx.connection.execute(
+        """
+        UPDATE assignments SET state = ?
+        WHERE id = ? AND EXISTS (
+            SELECT 1 FROM missions
+            WHERE missions.id = assignments.mission_id AND missions.organization_id = ?
+        )
+        RETURNING id, mission_id, position_id, crew_member_profile_id, state
+        """,
+        (state, assignment_id, organization_id),
+    ).fetchone()
+    if row is None:
+        raise LookupError("Assignment not found in organization")
+    return _assignment_from_row(*row)
 
 
 def cancel_mission_assignments(
@@ -400,4 +581,12 @@ def cancel_mission_assignments(
     *,
     states: tuple[AssignmentState, ...] | None = None,
 ) -> None:
-    ...
+    serialized_states = json.dumps(states) if states is not None else None
+    tx.connection.execute(
+        """
+        UPDATE assignments SET state = 'cancelled'
+        WHERE mission_id = (SELECT id FROM missions WHERE id = ? AND organization_id = ?)
+          AND (? IS NULL OR state IN (SELECT value FROM json_each(?)))
+        """,
+        (mission_id, organization_id, serialized_states, serialized_states),
+    )

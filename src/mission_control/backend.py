@@ -1,6 +1,7 @@
 """Token-first Python API for Mission Control."""
 
 import os
+from collections import defaultdict
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from uuid import uuid4
 
 import jwt
 
-from . import db
+from . import auto_matcher, db
 from .db import PasswordHash, Transaction
 from .models import (
     Assignment,
@@ -27,6 +28,7 @@ from .models import (
     CrewSkill,
     Mission,
     MissionId,
+    MissionPosition,
     MissionRecommendation,
     MissionState,
     Organization,
@@ -47,6 +49,7 @@ _JWT_ALGORITHM = "HS256"
 _ACCESS_TOKEN_LIFETIME = timedelta(minutes=15)
 _REFRESH_TOKEN_LIFETIME = timedelta(days=7)
 _USER_ROLES = ("director", "mission_lead", "crew_member")
+_STAFFING_STATES: tuple[MissionState, ...] = ("created", "pending_assignments")
 _PASSWORD_ITERATIONS = 600_000
 _PASSWORD_HASH_SCHEME = f"pbkdf2-sha256:{_PASSWORD_ITERATIONS}"
 _PASSWORD_SALT_SIZE = 16
@@ -324,15 +327,75 @@ def _create_organization_account(username: str, password: str, role: UserRole) -
         return db.create_user(tx, auth.organization_id, role, username, password_hash)
 
 
+def _require_organization(tx: Transaction, organization_id: OrganizationId) -> Organization:
+    organization = db.get_organization(tx, organization_id)
+    if organization is None:
+        raise NotFoundError("Organization not found")
+    return organization
+
+
+def _require_mission(
+    tx: Transaction, organization_id: OrganizationId, mission_id: MissionId
+) -> Mission:
+    mission = db.get_mission(tx, organization_id, mission_id)
+    if mission is None:
+        raise NotFoundError("Mission not found")
+    return mission
+
+
+def _require_pending_approval(mission: Mission) -> None:
+    if mission.state != "pending_approval":
+        raise ConflictError("Mission is not pending approval")
+
+
+def _require_staffing(mission: Mission) -> None:
+    if mission.state not in _STAFFING_STATES:
+        raise ConflictError("Mission is no longer accepting crew assignments")
+
+
+def _validate_crew_role(settings: OrganizationSettings, role: object) -> None:
+    if not isinstance(role, str) or role not in settings.crew_roles:
+        raise ValidationError("Crew role is not defined by the organization")
+
+
+def _skill_bounds(settings: OrganizationSettings) -> dict[str, tuple[int, int]]:
+    return {skill.name: (skill.min_value, skill.max_value) for skill in settings.available_skills}
+
+
+def _validate_skill_values(
+    skills: object,
+    bounds: dict[str, tuple[int, int]],
+    value_attribute: Literal["value", "min_value"],
+) -> None:
+    if not isinstance(skills, (tuple, list)):
+        raise ValidationError("Skills must be a sequence")
+    seen: set[str] = set()
+    for skill in skills:
+        name = getattr(skill, "skill_name", None)
+        if not isinstance(name, str) or name not in bounds:
+            raise ValidationError("Skill is not defined by the organization")
+        if name in seen:
+            raise ValidationError("Skill names must be distinct")
+        seen.add(name)
+        minimum, maximum = bounds[name]
+        value = getattr(skill, value_attribute, None)
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ValidationError(
+                f"Skill {name!r} must be an integer between {minimum} and {maximum}"
+            )
+
+
+def _validate_availability(available: bool) -> None:
+    if type(available) is not bool:
+        raise ValidationError("Availability must be a boolean")
+
+
 @_RequireRole("director", "mission_lead", "crew_member")
 class _OrganizationFeatures:
     @staticmethod
     def get_organization(token: AccessToken) -> Organization:
         with db.transaction() as tx:
-            organization = db.get_organization(tx, _current_auth().organization_id)
-        if organization is None:
-            raise NotFoundError("Organization not found")
-        return organization
+            return _require_organization(tx, _current_auth().organization_id)
 
 
 @_RequireRole("director")
@@ -354,44 +417,132 @@ class _DirectorFeatures:
     def list_organization_missions(
         token: AccessToken, *, state: MissionState | None = None
     ) -> list[Mission]:
-        # Return missions in the director's organization, optionally filtered by state.
-        ...
+        with db.transaction() as tx:
+            return db.list_missions(
+                tx, _current_auth().organization_id, states=(state,) if state is not None else None
+            )
 
     @staticmethod
     def get_organization_mission(token: AccessToken, mission_id: MissionId) -> Mission:
-        # Fetch the mission in the director's organization or raise NotFoundError.
-        ...
+        with db.transaction() as tx:
+            return _require_mission(tx, _current_auth().organization_id, mission_id)
 
     @staticmethod
     def list_organization_mission_assignments(
         token: AccessToken, mission_id: MissionId
     ) -> list[Assignment]:
-        # Require the mission to exist in the director's organization.
-        # Return the mission's assignments.
-        ...
+        organization_id = _current_auth().organization_id
+        with db.transaction() as tx:
+            mission = _require_mission(tx, organization_id, mission_id)
+            return db.list_assignments(tx, organization_id, mission_id=mission.id)
 
     @staticmethod
     def approve_mission(token: AccessToken, mission_id: MissionId) -> Mission:
-        # In a write transaction, fetch the mission in the director's organization.
-        # Require pending_approval and read the configured order of approval steps.
-        # Advance from the base approval or current step to the next configured step, if any.
-        # Otherwise mark the mission approved and clear its approval step.
-        # Persist and return the updated mission.
-        ...
+        organization_id = _current_auth().organization_id
+        with db.transaction(write=True) as tx:
+            mission = _require_mission(tx, organization_id, mission_id)
+            _require_pending_approval(mission)
+            steps = _require_organization(tx, organization_id).settings.approval_steps
+            next_index = (
+                0 if mission.approval_step is None else steps.index(mission.approval_step) + 1
+            )
+            if next_index < len(steps):
+                return db.update_mission_status(
+                    tx, organization_id, mission.id, "pending_approval", steps[next_index]
+                )
+            return db.update_mission_status(tx, organization_id, mission.id, "approved", None)
 
     @staticmethod
     def reject_mission(token: AccessToken, mission_id: MissionId) -> Mission:
-        # In a write transaction, fetch the mission in the director's organization.
-        # Require pending_approval, mark the mission rejected, and clear its approval step.
-        # Cancel all mission assignments to release any accepted crew members.
-        # Return the updated mission after the changes commit together.
-        ...
+        organization_id = _current_auth().organization_id
+        with db.transaction(write=True) as tx:
+            mission = _require_mission(tx, organization_id, mission_id)
+            _require_pending_approval(mission)
+            rejected = db.update_mission_status(tx, organization_id, mission.id, "rejected", None)
+            db.cancel_mission_assignments(tx, organization_id, mission.id)
+            return rejected
 
 
 def _get_owned_mission(tx: Transaction, auth: AuthContext, mission_id: MissionId) -> Mission:
-    # Look up the mission in the caller's organization and confirm the caller is its mission lead.
-    # Return the mission or raise NotFoundError if either check fails.
-    ...
+    mission = _require_mission(tx, auth.organization_id, mission_id)
+    if mission.mission_lead_id != auth.user_id:
+        raise NotFoundError("Mission not found")
+    return mission
+
+
+def _require_open_position(
+    mission: Mission, position_id: PositionId, assignments: list[Assignment]
+) -> MissionPosition:
+    position = next(
+        (position for position in mission.positions if position.id == position_id), None
+    )
+    if position is None:
+        raise NotFoundError("Position not found")
+    if any(
+        assignment.position_id == position_id and assignment.state == "accepted"
+        for assignment in assignments
+    ):
+        raise ConflictError("Mission position is already staffed")
+    return position
+
+
+def _meets_position_requirements(profile: CrewMemberProfile, position: MissionPosition) -> bool:
+    if profile.role != position.role:
+        return False
+    skills = {skill.skill_name: skill.value for skill in profile.skills}
+    return all(
+        skill.skill_name in skills and skills[skill.skill_name] >= skill.min_value
+        for skill in position.min_skills
+    )
+
+
+def _has_accepted_assignment(
+    tx: Transaction, organization_id: OrganizationId, profile_id: CrewMemberProfileId
+) -> bool:
+    assignments = db.list_assignments(
+        tx, organization_id, crew_member_profile_id=profile_id, states=("accepted",)
+    )
+    return bool(assignments)
+
+
+def _matcher_inputs(
+    missions: list[Mission], profiles: list[CrewMemberProfile], assignments: list[Assignment]
+) -> tuple[tuple[auto_matcher.MatchMission, ...], tuple[auto_matcher.MatchCrewMember, ...]]:
+    staffing_mission_ids = {mission.id for mission in missions}
+    filled_positions: set[PositionId] = set()
+    accepted_profiles: set[CrewMemberProfileId] = set()
+    pending_profiles: set[CrewMemberProfileId] = set()
+    declines: defaultdict[CrewMemberProfileId, set[MissionId]] = defaultdict(set)
+    for assignment in assignments:
+        if assignment.state == "accepted":
+            filled_positions.add(assignment.position_id)
+            accepted_profiles.add(assignment.crew_member_profile_id)
+        elif assignment.state == "created":
+            pending_profiles.add(assignment.crew_member_profile_id)
+        elif assignment.state == "rejected" and assignment.mission_id in staffing_mission_ids:
+            declines[assignment.crew_member_profile_id].add(assignment.mission_id)
+
+    open_missions = []
+    for mission in missions:
+        open_positions = tuple(
+            position for position in mission.positions if position.id not in filled_positions
+        )
+        if open_positions:
+            entry = auto_matcher.MatchMission()
+            entry.mission_id = mission.id
+            entry.open_positions = open_positions
+            open_missions.append(entry)
+
+    open_mission_ids = {mission.mission_id for mission in open_missions}
+    crew_members = []
+    for profile in profiles:
+        member = auto_matcher.MatchCrewMember()
+        member.profile = profile
+        member.has_pending_assignment = profile.id in pending_profiles
+        member.has_accepted_assignment = profile.id in accepted_profiles
+        member.declined_mission_ids = frozenset(declines.get(profile.id, ())) & open_mission_ids
+        crew_members.append(member)
+    return tuple(open_missions), tuple(crew_members)
 
 
 @_RequireRole("mission_lead")
@@ -400,10 +551,18 @@ class _MissionLeadFeatures:
     def create_mission(
         token: AccessToken, positions: tuple[PositionRequirements, ...]
     ) -> Mission:
-        # Load the organization settings for the caller.
-        # Validate the configured crew size, role names, and integer minimum skills of each position.
-        # Create a mission and its position IDs in state created, owned by the caller.
-        ...
+        auth = _current_auth()
+        with db.transaction(write=True) as tx:
+            settings = _require_organization(tx, auth.organization_id).settings
+            if not isinstance(positions, (tuple, list)) or len(positions) != settings.crew_size:
+                raise ValidationError(
+                    "Mission position count must match the organization crew size"
+                )
+            bounds = _skill_bounds(settings)
+            for position in positions:
+                _validate_crew_role(settings, getattr(position, "role", None))
+                _validate_skill_values(getattr(position, "min_skills", None), bounds, "min_value")
+            return db.create_mission(tx, auth.organization_id, auth.user_id, tuple(positions))
 
     @staticmethod
     def list_missions(token: AccessToken, *, state: MissionState | None = None) -> list[Mission]:
@@ -418,35 +577,70 @@ class _MissionLeadFeatures:
 
     @staticmethod
     def get_mission(token: AccessToken, mission_id: MissionId) -> Mission:
-        # Return the requested mission after checking organization and mission lead ownership.
-        ...
+        with db.transaction() as tx:
+            return _get_owned_mission(tx, _current_auth(), mission_id)
 
     @staticmethod
     def list_mission_assignments(token: AccessToken, mission_id: MissionId) -> list[Assignment]:
-        # Require the caller to own the mission in their organization.
-        # Return all assignments for its positions.
-        ...
+        auth = _current_auth()
+        with db.transaction() as tx:
+            mission = _get_owned_mission(tx, auth, mission_id)
+            return db.list_assignments(tx, auth.organization_id, mission_id=mission.id)
 
     @staticmethod
     def list_eligible_crew(
         token: AccessToken, mission_id: MissionId, position_id: PositionId
     ) -> list[CrewCandidate]:
-        # Require an owned mission in a staffing state and an unfilled position in that mission.
-        # Find available crew in the organization whose role and skills meet the requirements.
-        # Exclude crew with an accepted assignment or any assignment for this mission.
-        # Return the eligible crew profiles with their usernames for manual selection.
-        ...
+        auth = _current_auth()
+        organization_id = auth.organization_id
+        with db.transaction() as tx:
+            mission = _get_owned_mission(tx, auth, mission_id)
+            _require_staffing(mission)
+            assignments = db.list_assignments(tx, organization_id, mission_id=mission.id)
+            position = _require_open_position(mission, position_id, assignments)
+            unavailable = {assignment.crew_member_profile_id for assignment in assignments}
+            unavailable.update(
+                assignment.crew_member_profile_id
+                for assignment in db.list_assignments(tx, organization_id, states=("accepted",))
+            )
+            profiles = db.list_crew_profiles(tx, organization_id)
+            users = db.list_users(tx, organization_id, role="crew_member")
+
+        eligible = {
+            profile.user_id: profile
+            for profile in profiles
+            if profile.available
+            and profile.id not in unavailable
+            and _meets_position_requirements(profile, position)
+        }
+        candidates = []
+        for user in users:
+            if user.id in eligible:
+                candidate = CrewCandidate()
+                candidate.profile = eligible[user.id]
+                candidate.username = user.username
+                candidates.append(candidate)
+        return candidates
 
     @staticmethod
     def recommend_crew(token: AccessToken, mission_id: MissionId) -> MissionRecommendation | None:
-        # Require an owned mission in created or pending_assignments.
-        # Read one snapshot of all staffable missions, crew profiles, and assignments in the organization.
-        # Keep only unfilled positions and carry each crew member's availability, pending and accepted
-        # commitments, and declined mission IDs into the matcher inputs.
-        # Run the matcher across the organization to maximize fully staffed missions.
-        # Require eligible crew with no pending or accepted commitments and no prior decline for the mission.
-        # Return the complete recommendation for the requested mission, or None if no plan includes it.
-        ...
+        auth = _current_auth()
+        organization_id = auth.organization_id
+        with db.transaction() as tx:
+            mission = _get_owned_mission(tx, auth, mission_id)
+            _require_staffing(mission)
+            missions = db.list_missions(tx, organization_id, states=_STAFFING_STATES)
+            profiles = db.list_crew_profiles(tx, organization_id)
+            assignments = db.list_assignments(
+                tx, organization_id, states=("created", "accepted", "rejected")
+            )
+
+        # The solver can run after the SQLite read transaction closes.
+        open_missions, crew_members = _matcher_inputs(missions, profiles, assignments)
+        if not open_missions:
+            return None
+        recommendations = auto_matcher.match(open_missions, crew_members)
+        return next((item for item in recommendations if item.mission_id == mission.id), None)
 
     @staticmethod
     def send_assignment(
@@ -455,21 +649,51 @@ class _MissionLeadFeatures:
         position_id: PositionId,
         crew_member_profile_id: CrewMemberProfileId,
     ) -> Assignment:
-        # In a write transaction, require an owned mission in a staffing state and its unfilled position.
-        # Load the target profile in the same organization and verify availability, role, and skills.
-        # Reject crew already committed to an accepted assignment or previously invited to this mission.
-        # Create the assignment in state created. If every position has been sent an assignment,
-        # advance the mission from created to pending_assignments without reverting on later declines.
-        # Commit and return the assignment.
-        ...
+        auth = _current_auth()
+        organization_id = auth.organization_id
+        with db.transaction(write=True) as tx:
+            mission = _get_owned_mission(tx, auth, mission_id)
+            _require_staffing(mission)
+            assignments = db.list_assignments(tx, organization_id, mission_id=mission.id)
+            position = _require_open_position(mission, position_id, assignments)
+            profile = db.get_crew_profile(tx, organization_id, crew_member_profile_id)
+            if profile is None:
+                raise NotFoundError("Crew profile not found")
+            if any(assignment.crew_member_profile_id == profile.id for assignment in assignments):
+                raise ConflictError("Crew member already received an assignment for this mission")
+            if not profile.available or _has_accepted_assignment(tx, organization_id, profile.id):
+                raise ConflictError("Crew member is unavailable for a new assignment")
+            if not _meets_position_requirements(profile, position):
+                raise ValidationError("Crew member does not meet the position requirements")
+
+            invitation = db.create_assignment(
+                tx, organization_id, mission.id, position.id, profile.id
+            )
+            if mission.state == "created":
+                invited_positions = {assignment.position_id for assignment in assignments}
+                invited_positions.add(position.id)
+                if len(invited_positions) == len(mission.positions):
+                    db.update_mission_status(
+                        tx, organization_id, mission.id, "pending_assignments", None
+                    )
+            return invitation
 
 
 def _get_own_assignment(
     tx: Transaction, auth: AuthContext, assignment_id: AssignmentId
 ) -> Assignment:
-    # Load the caller's crew profile and the assignment in the verified organization.
-    # Return the assignment only if it belongs to that profile, otherwise raise NotFoundError.
-    ...
+    assignment = db.get_assignment(tx, auth.organization_id, assignment_id)
+    profile = db.get_crew_profile_by_user(tx, auth.organization_id, auth.user_id)
+    if assignment is None or profile is None or assignment.crew_member_profile_id != profile.id:
+        raise NotFoundError("Assignment not found")
+    return assignment
+
+
+def _require_own_profile(tx: Transaction, auth: AuthContext) -> CrewMemberProfile:
+    profile = db.get_crew_profile_by_user(tx, auth.organization_id, auth.user_id)
+    if profile is None:
+        raise NotFoundError("Crew profile not found")
+    return profile
 
 
 @_RequireRole("crew_member")
@@ -482,21 +706,34 @@ class _CrewMemberFeatures:
         *,
         available: bool,
     ) -> CrewMemberProfile:
-        # Require the caller to have no existing profile.
-        # Validate the chosen role and integer skill values against the organization settings.
-        # Store and return the profile with its permanent role and skills and its initial availability.
-        ...
+        auth = _current_auth()
+        organization_id = auth.organization_id
+        _validate_availability(available)
+        with db.transaction(write=True) as tx:
+            if db.get_crew_profile_by_user(tx, organization_id, auth.user_id) is not None:
+                raise ConflictError("Crew profile already exists")
+            settings = _require_organization(tx, organization_id).settings
+            _validate_crew_role(settings, role)
+            _validate_skill_values(skills, _skill_bounds(settings), "value")
+            return db.create_crew_profile(
+                tx, organization_id, auth.user_id, role, tuple(skills), available
+            )
 
     @staticmethod
     def get_crew_profile(token: AccessToken) -> CrewMemberProfile | None:
-        # Look up and return the caller's profile in the organization, or None before setup.
-        ...
+        auth = _current_auth()
+        with db.transaction() as tx:
+            return db.get_crew_profile_by_user(tx, auth.organization_id, auth.user_id)
 
     @staticmethod
     def set_availability(token: AccessToken, available: bool) -> CrewMemberProfile:
-        # In a write transaction, load the caller's profile and check for accepted assignments.
-        # Reject the update if any accepted assignment exists, otherwise save and return the profile.
-        ...
+        auth = _current_auth()
+        _validate_availability(available)
+        with db.transaction(write=True) as tx:
+            profile = _require_own_profile(tx, auth)
+            if _has_accepted_assignment(tx, auth.organization_id, profile.id):
+                raise ConflictError("Cannot change availability with an accepted assignment")
+            return db.update_crew_availability(tx, auth.organization_id, profile.id, available)
 
     @staticmethod
     def list_assignments(
@@ -508,26 +745,47 @@ class _CrewMemberFeatures:
 
     @staticmethod
     def get_assigned_mission(token: AccessToken, assignment_id: AssignmentId) -> Mission:
-        # Require the assignment to belong to the caller's profile in their organization.
-        # Return the mission referenced by that assignment.
-        ...
+        auth = _current_auth()
+        with db.transaction() as tx:
+            assignment = _get_own_assignment(tx, auth, assignment_id)
+            return _require_mission(tx, auth.organization_id, assignment.mission_id)
 
     @staticmethod
     def accept_assignment(token: AccessToken, assignment_id: AssignmentId) -> Assignment:
-        # In a write transaction, recheck assignment ownership, an open invitation, and staffing state.
-        # Require the caller to be available with no other accepted assignment and the position to be free.
-        # Mark the assignment accepted. If every position is now accepted, enter pending_approval,
-        # start at the base approval step, and cancel all outstanding invitations for the mission.
-        # Commit those changes together and return the accepted assignment.
-        ...
+        auth = _current_auth()
+        organization_id = auth.organization_id
+        with db.transaction(write=True) as tx:
+            assignment = _get_own_assignment(tx, auth, assignment_id)
+            if assignment.state != "created":
+                raise ConflictError("Assignment is no longer open")
+            mission = _require_mission(tx, organization_id, assignment.mission_id)
+            _require_staffing(mission)
+            profile = _require_own_profile(tx, auth)
+            if not profile.available or _has_accepted_assignment(tx, organization_id, profile.id):
+                raise ConflictError("Crew member is unavailable to accept this assignment")
+
+            staffed = db.list_assignments(
+                tx, organization_id, mission_id=mission.id, states=("accepted",)
+            )
+            _require_open_position(mission, assignment.position_id, staffed)
+            accepted = db.update_assignment_state(tx, organization_id, assignment.id, "accepted")
+            if len(staffed) + 1 == len(mission.positions):
+                db.update_mission_status(tx, organization_id, mission.id, "pending_approval", None)
+                db.cancel_mission_assignments(tx, organization_id, mission.id, states=("created",))
+            return accepted
 
     @staticmethod
     def reject_assignment(token: AccessToken, assignment_id: AssignmentId) -> Assignment:
-        # In a write transaction, fetch the caller's assignment and require a mission in a staffing state.
-        # Allow rejection of a created assignment, or an accepted one while the mission is pending_assignments.
-        # Mark the assignment rejected so matching excludes the crew member for this mission.
-        # Commit and return the updated assignment.
-        ...
+        auth = _current_auth()
+        organization_id = auth.organization_id
+        with db.transaction(write=True) as tx:
+            assignment = _get_own_assignment(tx, auth, assignment_id)
+            mission = _require_mission(tx, organization_id, assignment.mission_id)
+            _require_staffing(mission)
+            can_rescind = assignment.state == "accepted" and mission.state == "pending_assignments"
+            if assignment.state != "created" and not can_rescind:
+                raise ConflictError("Assignment cannot be declined in its current state")
+            return db.update_assignment_state(tx, organization_id, assignment.id, "rejected")
 
 
 # Export protected functions through their decorated groups to keep a flat module API.
