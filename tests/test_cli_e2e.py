@@ -47,10 +47,12 @@ def _run_cli(*answers: str) -> str:
     return result.stdout
 
 
-def _signup(username: str, *actions: str) -> str:
+def _signup(
+    username: str, *actions: str, crew_size: str = "1", roles: str = "pilot", steps: str = "review"
+) -> str:
     return _run_cli(
         "2", username, _PASSWORD, _PASSWORD,
-        "1", "pilot", "review", "navigation", "0", "5", "",
+        crew_size, roles, steps, "navigation", "0", "5", "",
         *actions, "0",
     )
 
@@ -89,7 +91,7 @@ def test_signup_signin_and_signout_across_processes(cli_database):
         credentials = db.get_credentials(tx, "flight-director")
         assert credentials is not None and credentials.password_hash != _PASSWORD
 
-    restored = _run_cli("5", "0")
+    restored = _run_cli("6", "0")
     assert "flight-director  |  Director" in restored
     assert "Signed out." in restored
     assert _saved_tokens(session) is None
@@ -154,7 +156,7 @@ def test_role_menus_and_data_are_scoped_to_the_signed_in_account(cli_database):
         "2", "peer-lead", _PASSWORD, _PASSWORD,
         "3", "flight-crew", _PASSWORD, _PASSWORD,
         "3", "peer-crew", _PASSWORD, _PASSWORD,
-        "5",
+        "6",
     )
     assert "Created mission lead flight-lead." in director
     assert "Created crew member flight-crew." in director
@@ -163,21 +165,23 @@ def test_role_menus_and_data_are_scoped_to_the_signed_in_account(cli_database):
         "external-director",
         "2", "external-lead", _PASSWORD, _PASSWORD,
         "3", "external-crew", _PASSWORD, _PASSWORD,
-        "5",
+        "6",
     )
-    # Seed missions and assignments since the corresponding write workflows are still pending.
+    # Use recognizable fixtures to check which records each terminal can see.
     with db.transaction(write=True) as tx:
         _add_mission_and_assignment(tx, "flight-lead", "flight-crew", "flight")
         _add_mission_and_assignment(tx, "peer-lead", "peer-crew", "peer")
         _add_mission_and_assignment(tx, "external-lead", "external-crew", "external")
 
-    director = _run_cli("1", "flight-director", _PASSWORD, "4", "5", "0")
+    director = _run_cli("1", "flight-director", _PASSWORD, "4", "0", "5", "0", "6", "0")
     assert "List organization users" in director
     assert "flight-lead" in director
     assert "peer-crew" in director
+    assert "flight-mission" in director
+    assert "peer-mission" in director
     assert "external-" not in director
 
-    lead = _run_cli("1", "flight-lead", _PASSWORD, "4", "2", "0")
+    lead = _run_cli("1", "flight-lead", _PASSWORD, "5", "2", "1", "0", "0", "0")
     assert "flight-lead  |  Mission lead" in lead
     assert "List my missions" in lead
     assert "Choose one of the listed actions." in lead
@@ -185,13 +189,15 @@ def test_role_menus_and_data_are_scoped_to_the_signed_in_account(cli_database):
     assert "peer-mission" not in lead
     assert "external-mission" not in lead
     assert "Create crew member" not in lead
+    assert "Approve current step" not in lead
+    assert "flight-assignment" in lead
     _, lead_refresh = _saved_tokens(cli_database)
     access = backend.refresh_access_token(backend.RefreshToken(lead_refresh))
     with pytest.raises(backend.AuthorizationError):
         backend.create_crew_member(access, "invalid-created-account", _PASSWORD)
-    _run_cli("3", "0")
+    _run_cli("4", "0")
 
-    crew = _run_cli("1", "flight-crew", _PASSWORD, "2", "3", "0")
+    crew = _run_cli("1", "flight-crew", _PASSWORD, "2", "1", "0", "0", "4", "0")
     assert "flight-crew  |  Crew member" in crew
     assert "List my assignments" in crew
     assert "flight-assignment" in crew
@@ -199,3 +205,113 @@ def test_role_menus_and_data_are_scoped_to_the_signed_in_account(cli_database):
     assert "external-assignment" not in crew
     assert "List my missions" not in crew
     assert "Create mission lead" not in crew
+
+
+def test_cli_creates_and_staffs_mission_through_configured_approval_steps(cli_database):
+    _signup(
+        "director",
+        "2", "lead", _PASSWORD, _PASSWORD,
+        "3", "pilot-account", _PASSWORD, _PASSWORD,
+        "3", "medic-account", _PASSWORD, _PASSWORD,
+        "6",
+        crew_size="2", roles="pilot,medic", steps="review,safety",
+    )
+    pilot = _run_cli(
+        "1", "pilot-account", _PASSWORD,
+        "3", "1", "1", "6", "5", "n", "y",  # Set up an initially unavailable pilot.
+        "1", "0", "4", "0",                  # Make the pilot available and sign out.
+    )
+    assert "Enter a whole number within the displayed range." in pilot
+    assert "Crew profile created." in pilot
+    assert "You are now available." in pilot
+    _run_cli("1", "medic-account", _PASSWORD, "3", "1", "2", "", "y", "y", "0", "4", "0")
+
+    lead = _run_cli(
+        "1", "lead", _PASSWORD,
+        "3", "1", "3", "2", "", "y",  # Create a pilot position and a medic position.
+        "2", "1", "2", "n",            # Review the recommendation and return without sending.
+        "2", "y",                      # Run Auto Matcher again and send both invitations.
+        "0", "2", "3", "0", "4", "0",  # Filter the mission list to Pending assignments.
+    )
+    assert "navigation >= 3" in lead
+    assert "Auto Matcher recommendation" in lead
+    assert "pilot-account" in lead and "medic-account" in lead
+    assert lead.count("Sent 2 of 2 recommended assignments.") == 1
+    assert "My missions (Pending assignments)" in lead
+
+    for username in ("pilot-account", "medic-account"):
+        crew = _run_cli(
+            "1", username, _PASSWORD,
+            "2", "1", "1", "y",  # Open and accept the invitation.
+            "2", "3", "0",       # Filter to accepted assignments.
+            "3", "0", "4", "0",  # Check availability lock and sign out.
+        )
+        assert "Assignment accepted." in crew
+        assert "My assignments (Accepted)" in crew
+        assert "Availability is locked while you have an accepted assignment." in crew
+
+    director = _run_cli(
+        "1", "director", _PASSWORD, "5", "1",
+        "1", "y", "1", "y", "1", "y",   # Initial approval followed by review and safety.
+        "0", "0", "0",
+    )
+    assert "Pending approval (Initial approval)" in director
+    assert "Approval recorded. Next step is review." in director
+    assert "Approval recorded. Next step is safety." in director
+    assert "Mission approved." in director
+    director_token = backend.signin("director", _PASSWORD).access_token
+    (mission,) = backend.list_organization_missions(director_token, state="approved")
+    assert mission.approval_step is None
+    assignments = backend.list_organization_mission_assignments(director_token, mission.id)
+    assert [item.state for item in assignments] == ["accepted", "accepted"]
+
+
+def test_cli_manual_staffing_decline_withdraw_and_reject_mission(cli_database):
+    _signup("director", "6", crew_size="2", roles="pilot,medic")
+    director_token = backend.signin("director", _PASSWORD).access_token
+    backend.create_mission_lead(director_token, "lead", _PASSWORD)
+    pilots = ("pilot-a", "pilot-b", "pilot-c")
+    for username in (*pilots, "medic"):
+        backend.create_crew_member(director_token, username, _PASSWORD)
+        token = backend.signin(username, _PASSWORD).access_token
+        backend.create_crew_profile(token, "medic" if username == "medic" else "pilot", (), available=True)
+
+    lead = _run_cli(
+        "1", "lead", _PASSWORD,
+        "3", "1", "", "2", "", "y",  # Create a mission with two positions.
+        "2", "1",                     # Open the mission.
+        "1", "2", "1", "y",           # Invite the medic.
+        "2",                          # The pending medic invitation rules out a complete recommendation.
+        "1", "1", "1", "y",           # Invite each pilot to the same position.
+        "1", "1", "1", "y",
+        "1", "1", "1", "y",
+        "0", "0", "4", "0",
+    )
+    assert "Auto Matcher found no recommendation for this mission." in lead
+    assert "Eligible crew" in lead
+    for username in (*pilots, "medic"):
+        assert f"Sent assignment to {username}." in lead
+
+    withdrawn = _run_cli(
+        "1", "pilot-a", _PASSWORD, "2", "1", "1", "y", "1", "1", "y", "0", "4", "0"
+    )
+    assert "Withdraw acceptance" in withdrawn
+    assert "Assignment declined." in withdrawn
+    declined = _run_cli("1", "pilot-b", _PASSWORD, "2", "1", "2", "y", "0", "4", "0")
+    assert "Decline assignment" in declined
+    assert "Assignment declined." in declined
+    for username in ("pilot-c", "medic"):
+        accepted = _run_cli("1", username, _PASSWORD, "2", "1", "1", "y", "0", "4", "0")
+        assert "Assignment accepted." in accepted
+
+    director = _run_cli(
+        "1", "director", _PASSWORD, "5", "1", "1", "y", "2", "y", "0", "0", "6", "0"
+    )
+    assert "Pending approval (review)" in director
+    assert "Mission rejected and assignments cancelled." in director
+    (mission,) = backend.list_organization_missions(director_token, state="rejected")
+    assignments = backend.list_organization_mission_assignments(director_token, mission.id)
+    assert [item.state for item in assignments] == ["cancelled"] * 4
+
+    released = _run_cli("1", "pilot-c", _PASSWORD, "3", "1", "0", "4", "0")
+    assert "You are now unavailable." in released
