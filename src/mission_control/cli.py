@@ -2,20 +2,30 @@ import sqlite3
 from contextlib import closing
 
 import typer
-from ortools.sat.python import cp_model
 from rich.console import Console
 
-app = typer.Typer(no_args_is_help=True)
+from .cli_session import Session, session_path
+from .tui import Terminal
+
+app = typer.Typer()
 
 
-@app.callback()
-def main() -> None:
+@app.callback(invoke_without_command=True)
+def main(ctx: typer.Context) -> None:
     """Mission Control command-line interface."""
+    if ctx.invoked_subcommand is None:
+        try:
+            Terminal(Session(session_path())).run()
+        except (OSError, RuntimeError, sqlite3.Error) as error:
+            Console(stderr=True).print(str(error), style="red", markup=False)
+            raise typer.Exit(1) from error
 
 
 @app.command()
 def doctor() -> None:
     """Check that SQLite and the CP-SAT solver work."""
+    from ortools.sat.python import cp_model
+
     with closing(sqlite3.connect(":memory:")) as connection:
         (sqlite_version,) = connection.execute("SELECT sqlite_version()").fetchone()
 

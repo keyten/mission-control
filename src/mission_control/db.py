@@ -19,14 +19,18 @@ from .models import (
     CrewMemberProfileId,
     CrewRole,
     CrewSkill,
+    MinimumSkill,
     Mission,
     MissionId,
+    MissionPosition,
     MissionState,
     Organization,
     OrganizationId,
     OrganizationSettings,
     PositionId,
     PositionRequirements,
+    SkillDefinition,
+    SkillName,
     User,
     UserId,
     UserRole,
@@ -71,7 +75,8 @@ class Transaction:
                 self.connection.rollback()
 
 
-def _resolve_path(database_path: str | Path | None) -> Path:
+def resolve_path(database_path: str | Path | None = None) -> Path:
+    """Resolve an explicit path or the database configured for the local backend."""
     if database_path is None:
         database_path = os.environ.get(DATABASE_PATH_ENV)
     if not database_path:
@@ -81,7 +86,7 @@ def _resolve_path(database_path: str | Path | None) -> Path:
 
 def initialize(database_path: str | Path | None = None) -> None:
     """Create the database file if needed and apply pending migrations."""
-    path = _resolve_path(database_path)
+    path = resolve_path(database_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
@@ -93,7 +98,7 @@ def transaction(
     *, write: bool = False, database_path: str | Path | None = None
 ) -> Transaction:
     """Open a transaction on the configured or explicitly selected database."""
-    return Transaction(_resolve_path(database_path), write=write)
+    return Transaction(resolve_path(database_path), write=write)
 
 
 def create_organization(tx: Transaction, settings: OrganizationSettings) -> Organization:
@@ -120,7 +125,33 @@ def create_organization(tx: Transaction, settings: OrganizationSettings) -> Orga
 
 
 def get_organization(tx: Transaction, organization_id: OrganizationId) -> Organization | None:
-    ...
+    row = tx.connection.execute(
+        """
+        SELECT crew_size, crew_roles, approval_steps, available_skills
+        FROM organizations WHERE id = ?
+        """,
+        (organization_id,),
+    ).fetchone()
+    if row is None:
+        return None
+
+    crew_size, crew_roles, approval_steps, available_skills = row
+    settings = OrganizationSettings()
+    settings.crew_size = crew_size
+    settings.crew_roles = tuple(CrewRole(role) for role in json.loads(crew_roles))
+    settings.approval_steps = tuple(ApprovalStep(step) for step in json.loads(approval_steps))
+    skills = []
+    for values in json.loads(available_skills):
+        skill = SkillDefinition()
+        skill.name = SkillName(values["name"])
+        skill.min_value = values["min_value"]
+        skill.max_value = values["max_value"]
+        skills.append(skill)
+    settings.available_skills = tuple(skills)
+    organization = Organization()
+    organization.id = organization_id
+    organization.settings = settings
+    return organization
 
 
 def create_user(
@@ -161,7 +192,15 @@ def get_user(tx: Transaction, organization_id: OrganizationId, user_id: UserId) 
 def list_users(
     tx: Transaction, organization_id: OrganizationId, *, role: UserRole | None = None
 ) -> list[User]:
-    ...
+    rows = tx.connection.execute(
+        """
+        SELECT id, organization_id, role, username
+        FROM users WHERE organization_id = ? AND (? IS NULL OR role = ?)
+        ORDER BY username
+        """,
+        (organization_id, role, role),
+    )
+    return [_user_from_row(*row) for row in rows]
 
 
 def get_credentials(tx: Transaction, username: str) -> StoredCredentials | None:
@@ -238,7 +277,42 @@ def list_missions(
     mission_lead_id: UserId | None = None,
     states: tuple[MissionState, ...] | None = None,
 ) -> list[Mission]:
-    ...
+    serialized_states = json.dumps(states) if states is not None else None
+    rows = tx.connection.execute(
+        """
+        SELECT id, mission_lead_id, state, approval_step, positions FROM missions
+        WHERE organization_id = ?
+          AND (? IS NULL OR mission_lead_id = ?)
+          AND (? IS NULL OR state IN (SELECT value FROM json_each(?)))
+        ORDER BY id
+        """,
+        (organization_id, mission_lead_id, mission_lead_id, serialized_states, serialized_states),
+    )
+    missions = []
+    for mission_id, lead_id, state, approval_step, positions in rows:
+        mission = Mission()
+        mission.id = MissionId(mission_id)
+        mission.organization_id = organization_id
+        mission.mission_lead_id = UserId(lead_id)
+        mission.state = state
+        mission.approval_step = ApprovalStep(approval_step) if approval_step is not None else None
+        mission.positions = tuple(_position_from_json(values) for values in json.loads(positions))
+        missions.append(mission)
+    return missions
+
+
+def _position_from_json(values: dict) -> MissionPosition:
+    position = MissionPosition()
+    position.id = PositionId(values["id"])
+    position.role = CrewRole(values["role"])
+    requirements = []
+    for requirement in values["min_skills"]:
+        skill = MinimumSkill()
+        skill.skill_name = SkillName(requirement["skill_name"])
+        skill.min_value = requirement["min_value"]
+        requirements.append(skill)
+    position.min_skills = tuple(requirements)
+    return position
 
 
 def update_mission_status(
@@ -276,6 +350,38 @@ def list_assignments(
     states: tuple[AssignmentState, ...] | None = None,
 ) -> list[Assignment]:
     ...
+
+
+def list_crew_user_assignments(
+    tx: Transaction,
+    organization_id: OrganizationId,
+    user_id: UserId,
+    *,
+    state: AssignmentState | None = None,
+) -> list[Assignment]:
+    rows = tx.connection.execute(
+        """
+        SELECT assignment.id, assignment.mission_id, assignment.position_id,
+               assignment.crew_member_profile_id, assignment.state
+        FROM crew_member_profiles AS profile
+        JOIN assignments AS assignment ON assignment.crew_member_profile_id = profile.id
+        JOIN missions AS mission ON mission.id = assignment.mission_id
+        WHERE profile.user_id = ? AND mission.organization_id = ?
+          AND (? IS NULL OR assignment.state = ?)
+        ORDER BY assignment.id
+        """,
+        (user_id, organization_id, state, state),
+    )
+    assignments = []
+    for assignment_id, mission_id, position_id, profile_id, assignment_state in rows:
+        assignment = Assignment()
+        assignment.id = AssignmentId(assignment_id)
+        assignment.mission_id = MissionId(mission_id)
+        assignment.position_id = PositionId(position_id)
+        assignment.crew_member_profile_id = CrewMemberProfileId(profile_id)
+        assignment.state = assignment_state
+        assignments.append(assignment)
+    return assignments
 
 
 def update_assignment_state(

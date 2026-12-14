@@ -1,0 +1,201 @@
+"""Run the installed CLI with a real backend and isolated SQLite files."""
+
+import os
+import sqlite3
+import subprocess
+import sysconfig
+from contextlib import closing
+from pathlib import Path
+
+import jwt
+import pytest
+
+from mission_control import backend, db
+from mission_control.cli_session import SESSION_PATH_ENV
+
+_PASSWORD = "test-flight-password"
+_SIGNING_KEY = "mission-control-cli-test-only-signing-key"
+_CLI = Path(sysconfig.get_path("scripts")) / (
+    "mission-control.exe" if os.name == "nt" else "mission-control"
+)
+
+
+@pytest.fixture
+def cli_database(tmp_path, monkeypatch):
+    database = tmp_path / "cli.sqlite3"
+    session = tmp_path / "session.sqlite3"
+    monkeypatch.setenv(db.DATABASE_PATH_ENV, str(database))
+    monkeypatch.setenv(backend.JWT_SECRET_ENV, _SIGNING_KEY)
+    monkeypatch.setenv(SESSION_PATH_ENV, str(session))
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("COLUMNS", "120")
+    monkeypatch.setenv("NO_COLOR", "1")
+    db.initialize()
+    return session
+
+
+def _run_cli(*answers: str) -> str:
+    result = subprocess.run(
+        [_CLI],
+        input="\n".join(answers) + "\n",
+        capture_output=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _PASSWORD not in result.stdout + result.stderr
+    return result.stdout
+
+
+def _signup(username: str, *actions: str) -> str:
+    return _run_cli(
+        "2", username, _PASSWORD, _PASSWORD,
+        "1", "pilot", "review", "navigation", "0", "5", "",
+        *actions, "0",
+    )
+
+
+def _saved_tokens(session: Path) -> tuple[str, str] | None:
+    with closing(sqlite3.connect(session)) as connection:
+        return connection.execute(
+            "SELECT access_token, refresh_token FROM session WHERE id = 1"
+        ).fetchone()
+
+
+def _expire_saved_token(session: Path, which: str) -> None:
+    with closing(sqlite3.connect(session)) as connection, connection:
+        access, refresh = _saved_tokens(session)
+        expired = jwt.decode(
+            access if which == "access" else refresh, _SIGNING_KEY, algorithms=["HS256"]
+        )
+        expired["exp"] = 0
+        token = jwt.encode(expired, _SIGNING_KEY, algorithm="HS256")
+        if which == "access":
+            connection.execute("UPDATE session SET access_token = ?", (token,))
+        else:
+            connection.execute("UPDATE session SET refresh_token = ?", (token,))
+
+
+def test_signup_signin_and_signout_across_processes(cli_database):
+    session = cli_database
+    output = _signup("flight-director", "1")
+    assert "flight-director  |  Director" in output
+    assert "navigation (0 to 5)" in output
+    access, refresh = _saved_tokens(session)
+    user = backend.get_current_user(backend.AccessToken(access))
+    assert user.username == "flight-director"
+    assert jwt.decode(refresh, _SIGNING_KEY, algorithms=["HS256"])["token_type"] == "refresh"
+    with db.transaction() as tx:
+        credentials = db.get_credentials(tx, "flight-director")
+        assert credentials is not None and credentials.password_hash != _PASSWORD
+
+    restored = _run_cli("5", "0")
+    assert "flight-director  |  Director" in restored
+    assert "Signed out." in restored
+    assert _saved_tokens(session) is None
+
+    denied = _run_cli("1", "flight-director", "wrong password", "0")
+    assert "Invalid username or password" in denied
+    assert "Create mission lead" not in denied
+    assert _saved_tokens(session) is None
+
+    signed_in = _run_cli("1", "flight-director", _PASSWORD, "0")
+    assert "flight-director  |  Director" in signed_in
+    assert _saved_tokens(session) != (access, refresh)
+
+
+def test_cli_refreshes_saved_access_and_recovers_from_expired_refresh(cli_database):
+    session = cli_database
+    _signup("flight-director")
+    _expire_saved_token(session, "access")
+    expired_access, refresh = _saved_tokens(session)
+
+    output = _run_cli("1", "0")
+    assert "flight-director  |  Director" in output
+    assert "navigation (0 to 5)" in output
+    renewed, saved_refresh = _saved_tokens(session)
+    assert saved_refresh == refresh
+    assert renewed != expired_access
+    assert backend.get_current_user(backend.AccessToken(renewed)).username == "flight-director"
+
+    _expire_saved_token(session, "access")
+    _expire_saved_token(session, "refresh")
+    expired = _run_cli("1", "flight-director", _PASSWORD, "0")
+    assert "Your saved session expired or is no longer valid." in expired
+    assert "flight-director  |  Director" in expired
+    assert _saved_tokens(session)[1] != refresh
+
+
+def _add_mission_and_assignment(tx, lead: str, crew: str, identifier: str) -> None:
+    lead_user = db.get_credentials(tx, lead).user
+    crew_user = db.get_credentials(tx, crew).user
+    mission = f"{identifier}-mission"
+    position = f"{identifier}-position"
+    profile = f"{identifier}-profile"
+    tx.connection.execute(
+        "INSERT INTO missions VALUES (?, ?, ?, 'pending_assignments', NULL, json_array("
+        "json_object('id', ?, 'role', 'pilot', 'min_skills', json_array())))",
+        (mission, lead_user.organization_id, lead_user.id, position),
+    )
+    tx.connection.execute(
+        "INSERT INTO crew_member_profiles VALUES (?, ?, 'pilot', 1, '[]')",
+        (profile, crew_user.id),
+    )
+    tx.connection.execute(
+        "INSERT INTO assignments VALUES (?, ?, ?, ?, 'created')",
+        (f"{identifier}-assignment", mission, position, profile),
+    )
+
+
+def test_role_menus_and_data_are_scoped_to_the_signed_in_account(cli_database):
+    director = _signup(
+        "flight-director",
+        "2", "flight-lead", _PASSWORD, _PASSWORD,
+        "2", "peer-lead", _PASSWORD, _PASSWORD,
+        "3", "flight-crew", _PASSWORD, _PASSWORD,
+        "3", "peer-crew", _PASSWORD, _PASSWORD,
+        "5",
+    )
+    assert "Created mission lead flight-lead." in director
+    assert "Created crew member flight-crew." in director
+
+    _signup(
+        "external-director",
+        "2", "external-lead", _PASSWORD, _PASSWORD,
+        "3", "external-crew", _PASSWORD, _PASSWORD,
+        "5",
+    )
+    # Seed missions and assignments since the corresponding write workflows are still pending.
+    with db.transaction(write=True) as tx:
+        _add_mission_and_assignment(tx, "flight-lead", "flight-crew", "flight")
+        _add_mission_and_assignment(tx, "peer-lead", "peer-crew", "peer")
+        _add_mission_and_assignment(tx, "external-lead", "external-crew", "external")
+
+    director = _run_cli("1", "flight-director", _PASSWORD, "4", "5", "0")
+    assert "List organization users" in director
+    assert "flight-lead" in director
+    assert "peer-crew" in director
+    assert "external-" not in director
+
+    lead = _run_cli("1", "flight-lead", _PASSWORD, "4", "2", "0")
+    assert "flight-lead  |  Mission lead" in lead
+    assert "List my missions" in lead
+    assert "Choose one of the listed actions." in lead
+    assert "flight-mission" in lead
+    assert "peer-mission" not in lead
+    assert "external-mission" not in lead
+    assert "Create crew member" not in lead
+    _, lead_refresh = _saved_tokens(cli_database)
+    access = backend.refresh_access_token(backend.RefreshToken(lead_refresh))
+    with pytest.raises(backend.AuthorizationError):
+        backend.create_crew_member(access, "invalid-created-account", _PASSWORD)
+    _run_cli("3", "0")
+
+    crew = _run_cli("1", "flight-crew", _PASSWORD, "2", "3", "0")
+    assert "flight-crew  |  Crew member" in crew
+    assert "List my assignments" in crew
+    assert "flight-assignment" in crew
+    assert "peer-assignment" not in crew
+    assert "external-assignment" not in crew
+    assert "List my missions" not in crew
+    assert "Create mission lead" not in crew

@@ -267,8 +267,13 @@ def _verify_token_account(token: str, token_type: Literal["access", "refresh"]) 
     return user
 
 
+def get_current_user(token: AccessToken) -> User:
+    """Return the account represented by a verified access token."""
+    return _verify_token_account(token, "access")
+
+
 def _authenticate(token: AccessToken) -> AuthContext:
-    user = _verify_token_account(token, "access")
+    user = get_current_user(token)
     context = AuthContext()
     context.user_id = user.id
     context.organization_id = user.organization_id
@@ -323,8 +328,11 @@ def _create_organization_account(username: str, password: str, role: UserRole) -
 class _OrganizationFeatures:
     @staticmethod
     def get_organization(token: AccessToken) -> Organization:
-        # Load and return the organization identified by the verified context.
-        ...
+        with db.transaction() as tx:
+            organization = db.get_organization(tx, _current_auth().organization_id)
+        if organization is None:
+            raise NotFoundError("Organization not found")
+        return organization
 
 
 @_RequireRole("director")
@@ -339,8 +347,8 @@ class _DirectorFeatures:
 
     @staticmethod
     def list_users(token: AccessToken, *, role: UserRole | None = None) -> list[User]:
-        # Return users in the director's organization, optionally filtered by role.
-        ...
+        with db.transaction() as tx:
+            return db.list_users(tx, _current_auth().organization_id, role=role)
 
     @staticmethod
     def list_organization_missions(
@@ -399,8 +407,14 @@ class _MissionLeadFeatures:
 
     @staticmethod
     def list_missions(token: AccessToken, *, state: MissionState | None = None) -> list[Mission]:
-        # Return the caller's missions in their organization, optionally filtered by state.
-        ...
+        auth = _current_auth()
+        with db.transaction() as tx:
+            return db.list_missions(
+                tx,
+                auth.organization_id,
+                mission_lead_id=auth.user_id,
+                states=(state,) if state is not None else None,
+            )
 
     @staticmethod
     def get_mission(token: AccessToken, mission_id: MissionId) -> Mission:
@@ -488,9 +502,9 @@ class _CrewMemberFeatures:
     def list_assignments(
         token: AccessToken, *, state: AssignmentState | None = None
     ) -> list[Assignment]:
-        # Find the caller's profile in their organization and return an empty list before setup.
-        # Return only assignments addressed to that profile, optionally filtered by state.
-        ...
+        auth = _current_auth()
+        with db.transaction() as tx:
+            return db.list_crew_user_assignments(tx, auth.organization_id, auth.user_id, state=state)
 
     @staticmethod
     def get_assigned_mission(token: AccessToken, assignment_id: AssignmentId) -> Mission:
